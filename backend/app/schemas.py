@@ -1,0 +1,75 @@
+import re
+
+from pydantic import BaseModel, Field, HttpUrl, field_validator
+
+
+class RegisterIn(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=8, max_length=72)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value: str):
+        value = value.strip().lower()
+        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value):
+            raise ValueError("Enter a valid email address")
+        return value
+
+
+class LoginIn(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=72)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value: str):
+        value = value.strip().lower()
+        if not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", value):
+            raise ValueError("Enter a valid email address")
+        return value
+
+
+class SkillScoreIn(BaseModel):
+    skill_id: int
+    score: int = Field(ge=0, le=100)
+
+
+class ExperienceIn(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+    details: str = Field(default="", max_length=2000)
+    skills: list[str] = Field(default_factory=list, max_length=20)
+    performance_score: int | None = Field(default=None, ge=0, le=100)
+
+
+class ProfileIn(BaseModel):
+    weekly_hours: int = Field(ge=1, le=40)
+    skills: list[SkillScoreIn]
+    courses: list[ExperienceIn] = Field(default_factory=list, max_length=30)
+    projects: list[ExperienceIn] = Field(default_factory=list, max_length=30)
+
+
+class TargetIn(BaseModel):
+    role_id: int
+
+
+class StatusIn(BaseModel):
+    status: str
+    performance_score: int | None = Field(default=None, ge=0, le=100)
+
+
+class EvidenceIn(BaseModel):
+    item_id: int
+    url: HttpUrl
+    note: str = Field(default="", max_length=1000)
+
+
+class ReviewIn(BaseModel):
+    status: str
+    reviewer_note: str = Field(default="", max_length=1000)
+
+
+class RoleIn(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+    description: str = Field(min_length=1, max_length=1000)
+    skills: dict[str, int]

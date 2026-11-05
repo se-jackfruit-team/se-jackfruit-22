@@ -1,0 +1,366 @@
+import os
+import json
+import urllib.error
+import urllib.request
+
+import bcrypt
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from .auth import current_user, issue_token, require_role
+from .database import Base, SessionLocal, engine, get_db
+from .models import CareerRole, Evidence, RoleSkill, RoadmapItem, Skill, StudentExperience, User, UserSkill
+from .schemas import EvidenceIn, LoginIn, ProfileIn, RegisterIn, ReviewIn, RoleIn, StatusIn, TargetIn
+from .seed import CATALOG, seed_catalog
+
+Base.metadata.create_all(bind=engine)
+with SessionLocal() as startup_db:
+    seed_catalog(startup_db)
+    for role in ("mentor", "admin"):
+        email, password = os.getenv(f"{role.upper()}_EMAIL"), os.getenv(f"{role.upper()}_PASSWORD")
+        if email and password and not startup_db.scalar(select(User).where(User.email == email.lower())):
+            if len(password) < 12 or len(password.encode()) > 72:
+                raise RuntimeError(f"{role.upper()}_PASSWORD must be 12 to 72 bytes")
+            startup_db.add(User(name=role.title(), email=email.lower(), role=role, password_hash=bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()))
+    startup_db.commit()
+
+app = FastAPI(title="Upskill Path API", version="1.0.0")
+origins = os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=origins,
+    # Vite may choose a different port when its default port is already in use.
+    allow_origin_regex=r"http://(localhost|127\.0\.0\.1):\d+",
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def user_json(user: User):
+    return {"id": user.id, "name": user.name, "email": user.email, "role": user.role, "weekly_hours": user.weekly_hours, "target_role_id": user.target_role_id}
+
+
+@app.get("/api/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.post("/api/auth/register", status_code=201)
+def register(data: RegisterIn, db: Session = Depends(get_db)):
+    email = str(data.email).lower()
+    if db.scalar(select(User).where(User.email == email)):
+        raise HTTPException(409, "An account with this email already exists")
+    user = User(name=data.name.strip(), email=email, password_hash=bcrypt.hashpw(data.password.encode(), bcrypt.gensalt()).decode())
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return {"token": issue_token(user), "user": user_json(user)}
+
+
+@app.post("/api/auth/login")
+def login(data: LoginIn, db: Session = Depends(get_db)):
+    user = db.scalar(select(User).where(User.email == str(data.email).lower()))
+    if not user or not bcrypt.checkpw(data.password.encode(), user.password_hash.encode()):
+        raise HTTPException(401, "Email or password is incorrect")
+    return {"token": issue_token(user), "user": user_json(user)}
+
+
+@app.get("/api/me")
+def me(user: User = Depends(current_user)):
+    return user_json(user)
+
+
+@app.get("/api/catalog")
+def catalog(db: Session = Depends(get_db)):
+    skills = db.scalars(select(Skill).order_by(Skill.name)).all()
+    roles = db.scalars(select(CareerRole).order_by(CareerRole.name)).all()
+    return {"skills": [{"id": s.id, "name": s.name} for s in skills], "roles": [{"id": r.id, "name": r.name, "description": r.description, "skills": [{"name": link.skill.name, "required_score": link.required_score} for link in db.scalars(select(RoleSkill).where(RoleSkill.role_id == r.id)).all()]} for r in roles]}
+
+
+@app.get("/api/profile")
+def get_profile(db: Session = Depends(get_db), user: User = Depends(require_role("student", "mentor", "admin"))):
+    values = db.scalars(select(UserSkill).where(UserSkill.user_id == user.id)).all()
+    experiences = db.scalars(select(StudentExperience).where(StudentExperience.user_id == user.id).order_by(StudentExperience.id)).all()
+    return {**user_json(user), "skills": [{"skill_id": x.skill_id, "name": x.skill.name, "score": x.score} for x in values], "courses": [experience_json(x) for x in experiences if x.kind == "course"], "projects": [experience_json(x) for x in experiences if x.kind == "project"]}
+
+
+def experience_json(item: StudentExperience):
+    return {"id": item.id, "title": item.title, "details": item.details, "skills": [x for x in item.skills.split("|") if x], "performance_score": item.performance_score}
+
+
+@app.put("/api/profile")
+def save_profile(data: ProfileIn, db: Session = Depends(get_db), user: User = Depends(require_role("student"))):
+    if len({s.skill_id for s in data.skills}) != len(data.skills):
+        raise HTTPException(422, "Each skill can only be listed once")
+    for item in data.skills:
+        if not db.get(Skill, item.skill_id):
+            raise HTTPException(422, f"Unknown skill: {item.skill_id}")
+    user.weekly_hours = data.weekly_hours
+    existing = {row.skill_id: row for row in db.scalars(select(UserSkill).where(UserSkill.user_id == user.id)).all()}
+    for item in data.skills:
+        if item.skill_id in existing:
+            existing[item.skill_id].score = item.score
+            del existing[item.skill_id]
+        else:
+            db.add(UserSkill(user_id=user.id, skill_id=item.skill_id, score=item.score))
+    for stale in existing.values():
+        db.delete(stale)
+    db.query(StudentExperience).filter(StudentExperience.user_id == user.id).delete()
+    for kind, rows in (("course", data.courses), ("project", data.projects)):
+        for row in rows:
+            db.add(StudentExperience(user_id=user.id, kind=kind, title=row.title.strip(), details=row.details.strip(), skills="|".join(dict.fromkeys(s.strip() for s in row.skills if s.strip())), performance_score=row.performance_score))
+    db.commit()
+    return {"saved": True}
+
+
+@app.put("/api/target")
+def save_target(data: TargetIn, db: Session = Depends(get_db), user: User = Depends(require_role("student"))):
+    if not db.get(CareerRole, data.role_id):
+        raise HTTPException(404, "Career role not found")
+    user.target_role_id = data.role_id
+    db.commit()
+    return {"saved": True}
+
+
+@app.get("/api/analysis")
+def analysis(db: Session = Depends(get_db), user: User = Depends(require_role("student"))):
+    if not user.target_role_id:
+        raise HTTPException(400, "Choose a target role first")
+    role = db.get(CareerRole, user.target_role_id)
+    own = {x.skill_id: x.score for x in db.scalars(select(UserSkill).where(UserSkill.user_id == user.id)).all()}
+    experiences = db.scalars(select(StudentExperience).where(StudentExperience.user_id == user.id)).all()
+    items = db.scalars(select(RoleSkill).where(RoleSkill.role_id == role.id)).all()
+    report = []
+    for link in items:
+        current = own.get(link.skill_id, 0)
+        relevant = [e for e in experiences if link.skill.name.lower() in [tag.lower() for tag in e.skills.split("|")]]
+        course_count = sum(e.kind == "course" for e in relevant)
+        project_count = sum(e.kind == "project" for e in relevant)
+        ratings = [e.performance_score for e in relevant if e.performance_score is not None]
+        performance = round(sum(ratings) / len(ratings)) if ratings else None
+        gap = max(0, link.required_score-current)
+        priority = (gap + (12 if not relevant else 0) + (8 if project_count == 0 else 0) + (max(0, 70-performance) * 0.15 if performance is not None else 0)) if gap > 0 else 0
+        report.append({"skill_id": link.skill_id, "skill": link.skill.name, "current": current, "required": link.required_score, "gap": gap, "priority": round(priority), "course_count": course_count, "project_count": project_count, "performance": performance})
+    report.sort(key=lambda x: (-x["priority"], -x["gap"], x["skill"]))
+    match = round(sum(min(x["current"], x["required"]) for x in report) / sum(x["required"] for x in report) * 100) if report else 0
+    return {"role": {"id": role.id, "name": role.name, "description": role.description}, "match_score": match, "profile_summary": {"courses": sum(e.kind == "course" for e in experiences), "projects": sum(e.kind == "project" for e in experiences)}, "gaps": report}
+
+
+def roadmap_json(item: RoadmapItem):
+    certification, certification_url = certification_for(item.skill.name)
+    engine = item.reason.split(":", 1)[0] if ":" in item.reason else "Adaptive recommender"
+    return {"id": item.id, "skill": item.skill.name, "skill_id": item.skill_id, "title": item.title, "resource_url": item.resource_url, "project": item.project, "reason": item.reason.split(": ", 1)[-1], "status": item.status, "order": item.order, "certification": certification, "certification_url": certification_url, "recommendation_engine": engine}
+
+
+@app.get("/api/roadmap")
+def get_roadmap(db: Session = Depends(get_db), user: User = Depends(require_role("student"))):
+    return [roadmap_json(x) for x in db.scalars(select(RoadmapItem).where(RoadmapItem.user_id == user.id).order_by(RoadmapItem.order)).all()]
+
+
+@app.post("/api/roadmap/generate")
+def generate_roadmap(db: Session = Depends(get_db), user: User = Depends(require_role("student"))):
+    if not user.target_role_id:
+        raise HTTPException(400, "Choose a target role first")
+    analysis_result = analysis(db, user)
+    current = {x.skill_id: x.score for x in db.scalars(select(UserSkill).where(UserSkill.user_id == user.id)).all()}
+    existing = {x.skill_id: x for x in db.scalars(select(RoadmapItem).where(RoadmapItem.user_id == user.id)).all()}
+    ai_steps, engine = ai_personalize(db, user, analysis_result)
+    for index, gap in enumerate(analysis_result["gaps"]):
+        skill = db.get(Skill, gap["skill_id"])
+        if gap["gap"] == 0:
+            if gap["skill_id"] in existing and existing[gap["skill_id"]].status == "not_started":
+                db.delete(existing[gap["skill_id"]])
+            continue
+        entry = existing.get(skill.id)
+        custom = ai_steps.get(skill.id, {})
+        reason = personalized_reason(gap, current.get(skill.id, 0))
+        if custom.get("reason"):
+            reason = custom["reason"]
+        reason = f"{engine}: {reason}"
+        if not entry:
+            entry = RoadmapItem(user_id=user.id, role_id=user.target_role_id, skill_id=skill.id, title=custom.get("title") or f"Build your {skill.name} foundation", resource_url=resource_for(skill.name), project=custom.get("project") or project_for(skill.name), reason=reason, order=index+1)
+            db.add(entry)
+        else:
+            if entry.status != "completed":
+                entry.order = index+1
+            entry.role_id = user.target_role_id
+            if entry.status != "completed":
+                entry.title = custom.get("title") or entry.title
+                entry.project = custom.get("project") or entry.project
+                entry.reason = reason
+    db.commit()
+    return get_roadmap(db, user)
+
+
+def resource_for(skill: str):
+    links = {"Python": "https://docs.python.org/3/tutorial/", "JavaScript": "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide", "React": "https://react.dev/learn", "SQL": "https://www.sqlbolt.com/", "Git": "https://git-scm.com/docs/gittutorial", "HTML & CSS": "https://developer.mozilla.org/en-US/docs/Learn_web_development/Core/Styling_basics", "APIs": "https://fastapi.tiangolo.com/tutorial/", "Statistics": "https://www.khanacademy.org/math/statistics-probability", "Data Visualisation": "https://matplotlib.org/stable/tutorials/", "Machine Learning": "https://scikit-learn.org/stable/tutorial/index.html"}
+    return links.get(skill, "https://developer.mozilla.org/")
+
+
+def project_for(skill: str):
+    projects = {"Python": "Write a command-line study planner that reads tasks from a file.", "JavaScript": "Build an interactive quiz with score tracking.", "React": "Create a reusable, filterable learning resource list.", "SQL": "Design a course catalogue and write queries for learner progress.", "Git": "Publish one of your learning projects with a clear commit history.", "HTML & CSS": "Build a responsive student portfolio page.", "APIs": "Create an endpoint that returns validated learning resources.", "Statistics": "Explore a small dataset and explain its summary statistics.", "Data Visualisation": "Turn a public dataset into three labelled charts.", "Machine Learning": "Train and evaluate a simple classifier on a public dataset."}
+    return projects.get(skill, f"Build a small project that demonstrates {skill}.")
+
+
+def certification_for(skill: str):
+    certifications = {
+        "Python": ("PCEP Certified Entry-Level Python Programmer", "https://pythoninstitute.org/pcep"),
+        "Git": ("GitHub Foundations Certification", "https://learn.github.com/certifications"),
+        "SQL": ("Microsoft Power BI Data Analyst Associate", "https://learn.microsoft.com/en-us/certifications/exams/pl-300/"),
+        "Data Visualisation": ("Microsoft Power BI Data Analyst Associate", "https://learn.microsoft.com/en-us/certifications/exams/pl-300/"),
+        "Machine Learning": ("AWS Certified Machine Learning Engineer – Associate", "https://aws.amazon.com/certification/certified-machine-learning-engineer-associate/"),
+    }
+    return certifications.get(skill, ("Build a portfolio certificate project", "https://github.com/"))
+
+
+def personalized_reason(gap, current):
+    context = []
+    if gap["course_count"]:
+        context.append(f"your profile lists {gap['course_count']} related course(s)")
+    if gap["project_count"]:
+        context.append(f"{gap['project_count']} related project(s)")
+    if gap["performance"] is not None:
+        context.append(f"your related work is rated {gap['performance']}/100")
+    evidence = "; ".join(context) if context else "you have not listed related course or project experience yet"
+    next_step = "Your recent performance suggests revisiting the foundations first." if gap["performance"] is not None and gap["performance"] < 60 else "A hands-on project will help turn study into evidence."
+    return f"Your {gap['skill']} score is {current}/100 and this role asks for {gap['required']}/100. Profile context: {evidence}. {next_step} Recommendations are prioritized by skill gap, experience coverage, and performance."
+
+
+def ai_personalize(db, user, analysis_result):
+    """Use OpenAI for tailored project ideas when configured; otherwise use the local adaptive ranker."""
+    api_key = os.getenv("OPENAI_API_KEY")
+    model = os.getenv("OPENAI_MODEL", "gpt-6-luna")
+    if not api_key:
+        return {}, "Adaptive profile recommender"
+    candidates = [g for g in analysis_result["gaps"] if g["gap"] > 0]
+    if not candidates:
+        return {}, f"OpenAI {model}"
+    experiences = db.scalars(select(StudentExperience).where(StudentExperience.user_id == user.id)).all()
+    context = {
+        "role": analysis_result["role"],
+        "weekly_hours": user.weekly_hours,
+        "skills": [{"name": g["skill"], "current": g["current"], "required": g["required"], "gap": g["gap"], "courses": g["course_count"], "projects": g["project_count"], "performance": g["performance"]} for g in candidates],
+        "courses_and_projects": [{"kind": e.kind, "title": e.title, "details": e.details[:500], "skills": e.skills.split("|"), "performance": e.performance_score} for e in experiences[:30]],
+    }
+    schema = {
+        "type": "object", "additionalProperties": False, "required": ["steps"],
+        "properties": {"steps": {"type": "array", "items": {"type": "object", "additionalProperties": False, "required": ["skill_id", "title", "reason", "project"], "properties": {"skill_id": {"type": "integer"}, "title": {"type": "string"}, "reason": {"type": "string"}, "project": {"type": "string"}}}}},
+    }
+    payload = {
+        "model": model,
+        "instructions": "You are Pathfinder, a careful student upskilling coach. Create a realistic, encouraging learning sequence for the supplied skill gaps. Use the student's actual courses, projects, time budget, and performance. Do not invent credentials, links, experience, or guarantees. Return exactly one step per supplied skill_id. Keep each title concise, each explanation specific, and each project achievable in the weekly time budget.",
+        "input": json.dumps(context, ensure_ascii=False),
+        "text": {"format": {"type": "json_schema", "name": "upskilling_plan", "strict": True, "schema": schema}},
+        "max_output_tokens": 1400,
+    }
+    request = urllib.request.Request("https://api.openai.com/v1/responses", data=json.dumps(payload).encode(), headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=25) as response:
+            result = json.loads(response.read())
+        text = next(block["text"] for item in result.get("output", []) if item.get("type") == "message" for block in item.get("content", []) if block.get("type") == "output_text")
+        steps = json.loads(text).get("steps", [])
+        valid_ids = {g["skill_id"] for g in candidates}
+        return {step["skill_id"]: step for step in steps if step.get("skill_id") in valid_ids}, f"OpenAI {model}"
+    except (urllib.error.URLError, TimeoutError, KeyError, ValueError, StopIteration, TypeError):
+        return {}, f"Adaptive profile recommender (OpenAI {model} unavailable)"
+
+
+@app.patch("/api/roadmap/{item_id}")
+def update_progress(item_id: int, data: StatusIn, db: Session = Depends(get_db), user: User = Depends(require_role("student"))):
+    if data.status not in {"not_started", "in_progress", "completed"}:
+        raise HTTPException(422, "Status must be not_started, in_progress, or completed")
+    item = db.scalar(select(RoadmapItem).where(RoadmapItem.id == item_id, RoadmapItem.user_id == user.id))
+    if not item:
+        raise HTTPException(404, "Roadmap item not found")
+    was_completed = item.status == "completed"
+    item.status = data.status
+    if data.status == "completed" and not was_completed:
+        score = data.performance_score if data.performance_score is not None else 70
+        skill_score = db.scalar(select(UserSkill).where(UserSkill.user_id == user.id, UserSkill.skill_id == item.skill_id))
+        if skill_score:
+            growth = max(1, round(10 * score / 100))
+            skill_score.score = min(100, skill_score.score + growth)
+        else:
+            db.add(UserSkill(user_id=user.id, skill_id=item.skill_id, score=max(1, round(10 * score / 100))))
+    db.commit()
+    result = roadmap_json(item)
+    result["updated_skill_score"] = db.scalar(select(UserSkill.score).where(UserSkill.user_id == user.id, UserSkill.skill_id == item.skill_id))
+    return result
+
+
+@app.post("/api/evidence", status_code=201)
+def submit_evidence(data: EvidenceIn, db: Session = Depends(get_db), user: User = Depends(require_role("student"))):
+    item = db.scalar(select(RoadmapItem).where(RoadmapItem.id == data.item_id, RoadmapItem.user_id == user.id))
+    if not item:
+        raise HTTPException(404, "Roadmap item not found")
+    evidence = Evidence(user_id=user.id, item_id=item.id, url=str(data.url), note=data.note)
+    item.status = "in_progress"
+    db.add(evidence)
+    db.commit()
+    db.refresh(evidence)
+    return evidence_json(evidence)
+
+
+def evidence_json(evidence: Evidence):
+    return {"id": evidence.id, "student": evidence.user.name, "item_id": evidence.item_id, "title": evidence.item.title, "url": evidence.url, "note": evidence.note, "status": evidence.status, "reviewer_note": evidence.reviewer_note}
+
+
+@app.get("/api/evidence/mine")
+def my_evidence(db: Session = Depends(get_db), user: User = Depends(require_role("student"))):
+    return [evidence_json(x) for x in db.scalars(select(Evidence).where(Evidence.user_id == user.id).order_by(Evidence.id.desc())).all()]
+
+
+@app.get("/api/mentor/reviews")
+def reviews(db: Session = Depends(get_db), user: User = Depends(require_role("mentor", "admin"))):
+    return [evidence_json(x) for x in db.scalars(select(Evidence).where(Evidence.status == "pending").order_by(Evidence.id)).all()]
+
+
+@app.patch("/api/mentor/reviews/{evidence_id}")
+def review(evidence_id: int, data: ReviewIn, db: Session = Depends(get_db), user: User = Depends(require_role("mentor", "admin"))):
+    if data.status not in {"approved", "rejected"}:
+        raise HTTPException(422, "Review must be approved or rejected")
+    evidence = db.get(Evidence, evidence_id)
+    if not evidence:
+        raise HTTPException(404, "Evidence not found")
+    evidence.status, evidence.reviewer_note = data.status, data.reviewer_note
+    if data.status == "approved":
+        was_completed = evidence.item.status == "completed"
+        evidence.item.status = "completed"
+        if not was_completed:
+            skill_score = db.scalar(select(UserSkill).where(UserSkill.user_id == evidence.user_id, UserSkill.skill_id == evidence.item.skill_id))
+            if skill_score:
+                skill_score.score = min(100, skill_score.score + 8)
+            else:
+                db.add(UserSkill(user_id=evidence.user_id, skill_id=evidence.item.skill_id, score=8))
+    elif evidence.item.status == "in_progress":
+        evidence.item.status = "not_started"
+    db.commit()
+    return evidence_json(evidence)
+
+
+@app.get("/api/admin/roles")
+def admin_roles(db: Session = Depends(get_db), user: User = Depends(require_role("admin"))):
+    return catalog(db)["roles"]
+
+
+@app.post("/api/admin/roles", status_code=201)
+def create_role(data: RoleIn, db: Session = Depends(get_db), user: User = Depends(require_role("admin"))):
+    if db.scalar(select(CareerRole).where(CareerRole.name == data.name)):
+        raise HTTPException(409, "Role already exists")
+    role = CareerRole(name=data.name, description=data.description)
+    db.add(role)
+    db.flush()
+    for name, score in data.skills.items():
+        if not 0 <= score <= 100:
+            raise HTTPException(422, "Skill scores must be from 0 to 100")
+        skill = db.scalar(select(Skill).where(Skill.name == name))
+        if not skill:
+            skill = Skill(name=name)
+            db.add(skill)
+            db.flush()
+        db.add(RoleSkill(role_id=role.id, skill_id=skill.id, required_score=score))
+    db.commit()
+    return {"id": role.id, "name": role.name, "description": role.description}
