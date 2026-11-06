@@ -141,6 +141,86 @@ def analysis_for_profile(email, profile):
     return next(gap for gap in report.json()["gaps"] if gap["skill"] == "Python")
 
 
+def data_analyst_report(email, scores_by_name=None, courses=None, projects=None):
+    token = register(email)
+    headers = {"Authorization": f"Bearer {token}"}
+    catalog = client.get("/api/catalog", headers=headers).json()
+    role = next(role for role in catalog["roles"] if role["name"] == "Data Analyst")
+    skill_ids = {skill["name"]: skill["id"] for skill in catalog["skills"]}
+    profile = {
+        "weekly_hours": 5,
+        "skills": [{"skill_id": skill_ids[name], "score": score} for name, score in (scores_by_name or {}).items()],
+        "courses": courses or [],
+        "projects": projects or [],
+    }
+    saved = client.put("/api/profile", headers=headers, json=profile)
+    assert saved.status_code == 200, saved.text
+    selected = client.put("/api/target", headers=headers, json={"role_id": role["id"]})
+    assert selected.status_code == 200, selected.text
+    response = client.get("/api/analysis", headers=headers)
+    assert response.status_code == 200, response.text
+    return role, response.json()
+
+
+def test_data_analyst_selection_is_reflected_in_analysis_report():
+    role, report = data_analyst_report("data-analyst-target@example.com")
+
+    assert report["role"]["id"] == role["id"]
+    assert report["role"]["name"] == "Data Analyst"
+
+
+def test_data_analyst_sql_comparison_uses_declared_score_without_matching_evidence():
+    _, report = data_analyst_report(
+        "sql-gap-comparison@example.com",
+        scores_by_name={"SQL": 30},
+    )
+
+    sql = next(item for item in report["gaps"] if item["skill"] == "SQL")
+    assert sql["current"] == 30
+    assert sql["required"] == 65
+    assert sql["gap"] == 35
+
+
+def test_data_analyst_gaps_are_ranked_by_priority_gap_then_skill_name():
+    _, report = data_analyst_report("data-analyst-gap-order@example.com")
+
+    # With no evidence, SQL has the largest gap; Data Visualisation and Python
+    # tie on priority and gap, so the skill-name tie-break puts it first.
+    assert [item["skill"] for item in report["gaps"]] == [
+        "SQL",
+        "Statistics",
+        "Data Visualisation",
+        "Python",
+        "Git",
+    ]
+    ranking_keys = [(-item["priority"], -item["gap"], item["skill"]) for item in report["gaps"]]
+    assert ranking_keys == sorted(ranking_keys)
+
+
+def test_data_analyst_report_entries_include_valid_comparison_fields():
+    _, report = data_analyst_report(
+        "data-analyst-report-fields@example.com",
+        scores_by_name={"SQL": 30, "Python": 75},
+    )
+
+    assert report["gaps"]
+    for item in report["gaps"]:
+        assert {"current", "required", "gap"} <= item.keys()
+        assert 0 <= item["current"] <= 100
+        assert 0 <= item["required"] <= 100
+        assert 0 <= item["gap"] <= 100
+        assert item["gap"] == max(0, item["required"] - item["current"])
+
+
+def test_completely_empty_profile_still_generates_zero_proficiency_report():
+    _, report = data_analyst_report("empty-data-analyst-profile@example.com")
+
+    assert report["gaps"]
+    for item in report["gaps"]:
+        assert item["current"] == 0
+        assert item["gap"] == item["required"]
+
+
 def test_proficiency_score_uses_weighted_declared_course_and_project_evidence():
     gap = analysis_for_profile(
         "weighted-score@example.com",
