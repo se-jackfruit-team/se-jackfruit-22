@@ -125,3 +125,77 @@ def test_only_admin_can_add_career_roles():
     created = client.post("/api/admin/roles", headers={"Authorization": f"Bearer {admin_token}"}, json=payload)
     assert created.status_code == 201
     assert created.json()["name"] == "Product Designer"
+
+
+def analysis_for_profile(email, profile):
+    token = register(email)
+    headers = {"Authorization": f"Bearer {token}"}
+    catalog = client.get("/api/catalog", headers=headers).json()
+    python = next(skill for skill in catalog["skills"] if skill["name"] == "Python")
+    role = next(role for role in catalog["roles"] if role["name"] == "AI/ML Engineer")
+    response = client.put("/api/profile", headers=headers, json={"weekly_hours": 5, **profile(python["id"])})
+    assert response.status_code == 200, response.text
+    assert client.put("/api/target", headers=headers, json={"role_id": role["id"]}).status_code == 200
+    report = client.get("/api/analysis", headers=headers)
+    assert report.status_code == 200, report.text
+    return next(gap for gap in report.json()["gaps"] if gap["skill"] == "Python")
+
+
+def test_proficiency_score_uses_weighted_declared_course_and_project_evidence():
+    gap = analysis_for_profile(
+        "weighted-score@example.com",
+        lambda skill_id: {
+            "skills": [{"skill_id": skill_id, "score": 40}],
+            "courses": [
+                {"title": "Python course", "skills": [" python "], "performance_score": 80},
+                {"title": "Python class", "skills": ["Python"]},
+            ],
+            "projects": [{"title": "Python app", "skills": ["PYTHON"], "performance_score": 90}],
+        },
+    )
+    # Course mean is (80 + default 50) / 2 = 65; total = 40*.40 + 65*.25 + 90*.35.
+    assert gap["current"] == 64
+    assert gap["course_count"] == 2
+    assert gap["project_count"] == 1
+
+
+def test_proficiency_score_redistributes_weights_when_evidence_categories_are_missing():
+    declared_and_course = analysis_for_profile(
+        "course-only-score@example.com",
+        lambda skill_id: {
+            "skills": [{"skill_id": skill_id, "score": 20}],
+            "courses": [{"title": "Python course", "skills": ["Python"], "performance_score": 60}],
+        },
+    )
+    assert declared_and_course["current"] == 35  # (20*.40 + 60*.25) / (.40 + .25)
+
+    declared_and_project = analysis_for_profile(
+        "project-only-score@example.com",
+        lambda skill_id: {
+            "skills": [{"skill_id": skill_id, "score": 20}],
+            "projects": [{"title": "Python project", "skills": ["Python"], "performance_score": 100}],
+        },
+    )
+    assert declared_and_project["current"] == 57  # (20*.40 + 100*.35) / (.40 + .35)
+
+
+def test_proficiency_score_handles_unknown_tags_and_no_evidence():
+    declared = analysis_for_profile(
+        "unknown-tag-score@example.com",
+        lambda skill_id: {
+            "skills": [{"skill_id": skill_id, "score": 100}],
+            "courses": [{"title": "Unmapped course", "skills": ["not in taxonomy"], "performance_score": 100}],
+        },
+    )
+    assert declared["current"] == 100
+
+    empty = analysis_for_profile(
+        "empty-score@example.com",
+        lambda skill_id: {
+            "skills": [],
+            "courses": [{"title": "Unmapped course", "skills": ["not in taxonomy"]}],
+            "projects": [],
+        },
+    )
+    assert empty["current"] == 0
+    assert 0 <= empty["current"] <= 100
