@@ -125,6 +125,39 @@ def save_target(data: TargetIn, db: Session = Depends(get_db), user: User = Depe
     return {"saved": True}
 
 
+def proficiency_score(skill: Skill, declared_scores: dict[int, int], experiences: list[StudentExperience]) -> int:
+    """Score a taxonomy skill from declared proficiency and tagged course/project evidence."""
+    normalized_name = skill.name.strip().casefold()
+    relevant = [
+        experience
+        for experience in experiences
+        if normalized_name in {tag.strip().casefold() for tag in (experience.skills or "").split("|") if tag.strip()}
+    ]
+
+    weighted_total = 0.0
+    available_weight = 0.0
+
+    declared = declared_scores.get(skill.id)
+    if declared is not None:
+        weighted_total += min(100, max(0, declared)) * 0.40
+        available_weight += 0.40
+
+    for kind, weight in (("course", 0.25), ("project", 0.35)):
+        category = [experience for experience in relevant if experience.kind == kind]
+        if not category:
+            continue
+        evidence_scores = [
+            min(100, max(0, experience.performance_score)) if experience.performance_score is not None else 50
+            for experience in category
+        ]
+        weighted_total += (sum(evidence_scores) / len(evidence_scores)) * weight
+        available_weight += weight
+
+    if available_weight == 0:
+        return 0
+    return min(100, max(0, round(weighted_total / available_weight)))
+
+
 @app.get("/api/analysis")
 def analysis(db: Session = Depends(get_db), user: User = Depends(require_role("student"))):
     if not user.target_role_id:
@@ -135,8 +168,8 @@ def analysis(db: Session = Depends(get_db), user: User = Depends(require_role("s
     items = db.scalars(select(RoleSkill).where(RoleSkill.role_id == role.id)).all()
     report = []
     for link in items:
-        current = own.get(link.skill_id, 0)
-        relevant = [e for e in experiences if link.skill.name.lower() in [tag.lower() for tag in e.skills.split("|")]]
+        current = proficiency_score(link.skill, own, experiences)
+        relevant = [e for e in experiences if link.skill.name.strip().casefold() in {tag.strip().casefold() for tag in (e.skills or "").split("|") if tag.strip()}]
         course_count = sum(e.kind == "course" for e in relevant)
         project_count = sum(e.kind == "project" for e in relevant)
         ratings = [e.performance_score for e in relevant if e.performance_score is not None]
