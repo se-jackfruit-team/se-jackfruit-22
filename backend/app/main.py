@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from .auth import current_user, issue_token, require_role
 from .database import Base, SessionLocal, engine, get_db
-from .models import CareerRole, Evidence, RoleSkill, RoadmapItem, Skill, StudentExperience, User, UserSkill
+from .models import CareerRole, Evidence, GitHubConnection, RoleSkill, RoadmapItem, Skill, StudentExperience, User, UserSkill
 from .schemas import EvidenceIn, LoginIn, ProfileIn, RegisterIn, ReviewIn, RoleIn, StatusIn, TargetIn
 from .seed import CATALOG, seed_catalog
 
@@ -84,11 +84,18 @@ def catalog(db: Session = Depends(get_db)):
 def get_profile(db: Session = Depends(get_db), user: User = Depends(require_role("student", "mentor", "admin"))):
     values = db.scalars(select(UserSkill).where(UserSkill.user_id == user.id)).all()
     experiences = db.scalars(select(StudentExperience).where(StudentExperience.user_id == user.id).order_by(StudentExperience.id)).all()
-    return {**user_json(user), "skills": [{"skill_id": x.skill_id, "name": x.skill.name, "score": x.score} for x in values], "courses": [experience_json(x) for x in experiences if x.kind == "course"], "projects": [experience_json(x) for x in experiences if x.kind == "project"]}
+    connection = db.get(GitHubConnection, user.id)
+    imported = [x for x in experiences if x.kind == "project" and x.details.startswith("[GitHub import]")]
+    return {**user_json(user), "github_username": connection.username if connection else None, "skills": [{"skill_id": x.skill_id, "name": x.skill.name, "score": x.score} for x in values], "courses": [experience_json(x) for x in experiences if x.kind == "course"], "projects": [experience_json(x) for x in experiences if x.kind == "project" and not x.details.startswith("[GitHub import]")], "github_projects": [github_experience_json(x) for x in imported]}
 
 
 def experience_json(item: StudentExperience):
     return {"id": item.id, "title": item.title, "details": item.details, "skills": [x for x in item.skills.split("|") if x], "performance_score": item.performance_score}
+
+
+def github_experience_json(item: StudentExperience):
+    description, _, url = item.details.removeprefix("[GitHub import] ").rpartition(" | ")
+    return {"id": item.id, "title": item.title, "details": description, "url": url, "skills": [x for x in item.skills.split("|") if x]}
 
 
 @app.put("/api/profile")
@@ -108,12 +115,79 @@ def save_profile(data: ProfileIn, db: Session = Depends(get_db), user: User = De
             db.add(UserSkill(user_id=user.id, skill_id=item.skill_id, score=item.score))
     for stale in existing.values():
         db.delete(stale)
-    db.query(StudentExperience).filter(StudentExperience.user_id == user.id).delete()
+    db.query(StudentExperience).filter(StudentExperience.user_id == user.id, ~StudentExperience.details.startswith("[GitHub import]")).delete()
     for kind, rows in (("course", data.courses), ("project", data.projects)):
         for row in rows:
             db.add(StudentExperience(user_id=user.id, kind=kind, title=row.title.strip(), details=row.details.strip(), skills="|".join(dict.fromkeys(s.strip() for s in row.skills if s.strip())), performance_score=row.performance_score))
     db.commit()
     return {"saved": True}
+
+
+@app.put("/api/profile/github")
+def import_github(data: dict, db: Session = Depends(get_db), user: User = Depends(require_role("student"))):
+    """Import public GitHub repositories and language evidence with read-only API calls."""
+    username = str(data.get("username", "")).strip()
+    if not username or len(username) > 39 or not all(c.isalnum() or c == "-" for c in username) or username.startswith("-") or username.endswith("-"):
+        raise HTTPException(422, "Enter a valid GitHub username")
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "Pathfinder-Student-Skills"}
+    try:
+        profile_request = urllib.request.Request(f"https://api.github.com/users/{username}", headers=headers)
+        with urllib.request.urlopen(profile_request, timeout=8) as response:
+            account = json.loads(response.read())
+        if account.get("type") != "User":
+            raise HTTPException(422, "That GitHub account is not a user account")
+        repos_request = urllib.request.Request(f"https://api.github.com/users/{account['login']}/repos?per_page=100&sort=updated", headers=headers)
+        with urllib.request.urlopen(repos_request, timeout=12) as response:
+            repos = json.loads(response.read())
+        if not isinstance(repos, list):
+            raise HTTPException(503, "GitHub returned an unexpected repository response")
+    except HTTPException:
+        raise
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise HTTPException(404, "GitHub account was not found")
+        raise HTTPException(503, "GitHub is unavailable or has limited API requests. You can still edit your profile manually.")
+    except (urllib.error.URLError, TimeoutError, ValueError, KeyError, TypeError):
+        raise HTTPException(503, "GitHub is unavailable. You can still edit your profile manually.")
+
+    connection = db.get(GitHubConnection, user.id)
+    if connection:
+        connection.username = account["login"]
+    else:
+        db.add(GitHubConnection(user_id=user.id, username=account["login"]))
+    db.query(StudentExperience).filter(StudentExperience.user_id == user.id, StudentExperience.details.startswith("[GitHub import]")).delete()
+
+    imported = []
+    languages = set()
+    for repo in repos[:30]:
+        if repo.get("fork") or repo.get("private") or not repo.get("html_url"):
+            continue
+        repo_languages = {repo["language"]} if repo.get("language") else set()
+        language_url = repo.get("languages_url")
+        if language_url:
+            try:
+                language_request = urllib.request.Request(language_url, headers=headers)
+                with urllib.request.urlopen(language_request, timeout=5) as response:
+                    repo_languages.update(json.loads(response.read()).keys())
+            except (urllib.error.URLError, TimeoutError, ValueError):
+                pass
+        languages.update(repo_languages)
+        tags = [name for name in repo_languages]
+        description = repo.get("description") or "Public GitHub repository"
+        details = f"[GitHub import] {description} | {repo.get('html_url')}"
+        db.add(StudentExperience(user_id=user.id, kind="project", title=repo.get("name", "GitHub repository")[:160], details=details[:2000], skills="|".join(tags)))
+        imported.append(repo)
+    db.commit()
+    return {"username": account["login"], "repositories_imported": len(imported), "languages": sorted(languages)}
+
+
+@app.delete("/api/profile/github", status_code=204)
+def disconnect_github(db: Session = Depends(get_db), user: User = Depends(require_role("student"))):
+    connection = db.get(GitHubConnection, user.id)
+    if connection:
+        db.delete(connection)
+    db.query(StudentExperience).filter(StudentExperience.user_id == user.id, StudentExperience.details.startswith("[GitHub import]")).delete()
+    db.commit()
 
 
 @app.put("/api/target")
