@@ -4,9 +4,10 @@ os.environ["DATABASE_URL"] = "sqlite:///./test_upskill.db"
 os.environ["SECRET_KEY"] = "test-secret-that-is-long-and-only-used-for-tests"
 
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 from app.database import Base, SessionLocal, engine
 from app.main import app
-from app.models import User
+from app.models import User, UserSkill
 
 Base.metadata.drop_all(bind=engine)
 Base.metadata.create_all(bind=engine)
@@ -204,3 +205,234 @@ def test_students_cannot_read_another_students_private_profile_or_roadmap():
     assert client.get("/api/profile", headers=second_headers).json()["email"] == "private-two@example.com"
     assert client.get("/api/roadmap", headers=second_headers).json() == []
     assert client.patch(f"/api/roadmap/{roadmap[0]['id']}", headers=second_headers, json={"status": "completed"}).status_code == 404
+def analysis_for_profile(email, profile):
+    token = register(email)
+    headers = {"Authorization": f"Bearer {token}"}
+    catalog = client.get("/api/catalog", headers=headers).json()
+    python = next(skill for skill in catalog["skills"] if skill["name"] == "Python")
+    role = next(role for role in catalog["roles"] if role["name"] == "AI/ML Engineer")
+    response = client.put("/api/profile", headers=headers, json={"weekly_hours": 5, **profile(python["id"])})
+    assert response.status_code == 200, response.text
+    assert client.put("/api/target", headers=headers, json={"role_id": role["id"]}).status_code == 200
+    report = client.get("/api/analysis", headers=headers)
+    assert report.status_code == 200, report.text
+    return next(gap for gap in report.json()["gaps"] if gap["skill"] == "Python")
+
+
+def data_analyst_report(email, scores_by_name=None, courses=None, projects=None):
+    token = register(email)
+    headers = {"Authorization": f"Bearer {token}"}
+    catalog = client.get("/api/catalog", headers=headers).json()
+    role = next(role for role in catalog["roles"] if role["name"] == "Data Analyst")
+    skill_ids = {skill["name"]: skill["id"] for skill in catalog["skills"]}
+    profile = {
+        "weekly_hours": 5,
+        "skills": [{"skill_id": skill_ids[name], "score": score} for name, score in (scores_by_name or {}).items()],
+        "courses": courses or [],
+        "projects": projects or [],
+    }
+    saved = client.put("/api/profile", headers=headers, json=profile)
+    assert saved.status_code == 200, saved.text
+    selected = client.put("/api/target", headers=headers, json={"role_id": role["id"]})
+    assert selected.status_code == 200, selected.text
+    response = client.get("/api/analysis", headers=headers)
+    assert response.status_code == 200, response.text
+    return role, response.json()
+
+
+def test_data_analyst_selection_is_reflected_in_analysis_report():
+    role, report = data_analyst_report("data-analyst-target@example.com")
+
+    assert report["role"]["id"] == role["id"]
+    assert report["role"]["name"] == "Data Analyst"
+
+
+def test_data_analyst_sql_comparison_uses_declared_score_without_matching_evidence():
+    _, report = data_analyst_report(
+        "sql-gap-comparison@example.com",
+        scores_by_name={"SQL": 30},
+    )
+
+    sql = next(item for item in report["gaps"] if item["skill"] == "SQL")
+    assert sql["current"] == 30
+    assert sql["required"] == 65
+    assert sql["gap"] == 35
+
+
+def test_data_analyst_gaps_are_ranked_by_priority_gap_then_skill_name():
+    _, report = data_analyst_report("data-analyst-gap-order@example.com")
+
+    # With no evidence, SQL has the largest gap; Data Visualisation and Python
+    # tie on priority and gap, so the skill-name tie-break puts it first.
+    assert [item["skill"] for item in report["gaps"]] == [
+        "SQL",
+        "Statistics",
+        "Data Visualisation",
+        "Python",
+        "Git",
+    ]
+    ranking_keys = [(-item["priority"], -item["gap"], item["skill"]) for item in report["gaps"]]
+    assert ranking_keys == sorted(ranking_keys)
+
+
+def test_data_analyst_report_entries_include_valid_comparison_fields():
+    _, report = data_analyst_report(
+        "data-analyst-report-fields@example.com",
+        scores_by_name={"SQL": 30, "Python": 75},
+    )
+
+    assert report["gaps"]
+    for item in report["gaps"]:
+        assert {"current", "required", "gap"} <= item.keys()
+        assert 0 <= item["current"] <= 100
+        assert 0 <= item["required"] <= 100
+        assert 0 <= item["gap"] <= 100
+        assert item["gap"] == max(0, item["required"] - item["current"])
+
+
+def test_completely_empty_profile_still_generates_zero_proficiency_report():
+    _, report = data_analyst_report("empty-data-analyst-profile@example.com")
+
+    assert report["gaps"]
+    for item in report["gaps"]:
+        assert item["current"] == 0
+        assert item["gap"] == item["required"]
+
+
+def test_proficiency_score_uses_weighted_declared_course_and_project_evidence():
+    gap = analysis_for_profile(
+        "weighted-score@example.com",
+        lambda skill_id: {
+            "skills": [{"skill_id": skill_id, "score": 40}],
+            "courses": [
+                {"title": "Python course", "skills": [" python "], "performance_score": 80},
+                {"title": "Python class", "skills": ["Python"]},
+            ],
+            "projects": [{"title": "Python app", "skills": ["PYTHON"], "performance_score": 90}],
+        },
+    )
+    # Course mean is (80 + default 50) / 2 = 65; total = 40*.40 + 65*.25 + 90*.35.
+    assert gap["current"] == 64
+    assert gap["course_count"] == 2
+    assert gap["project_count"] == 1
+
+
+def test_proficiency_score_redistributes_weights_when_evidence_categories_are_missing():
+    declared_and_course = analysis_for_profile(
+        "course-only-score@example.com",
+        lambda skill_id: {
+            "skills": [{"skill_id": skill_id, "score": 20}],
+            "courses": [{"title": "Python course", "skills": ["Python"], "performance_score": 60}],
+        },
+    )
+    assert declared_and_course["current"] == 35  # (20*.40 + 60*.25) / (.40 + .25)
+
+    declared_and_project = analysis_for_profile(
+        "project-only-score@example.com",
+        lambda skill_id: {
+            "skills": [{"skill_id": skill_id, "score": 20}],
+            "projects": [{"title": "Python project", "skills": ["Python"], "performance_score": 100}],
+        },
+    )
+    assert declared_and_project["current"] == 57  # (20*.40 + 100*.35) / (.40 + .35)
+
+
+def test_proficiency_score_handles_unknown_tags_and_no_evidence():
+    declared = analysis_for_profile(
+        "unknown-tag-score@example.com",
+        lambda skill_id: {
+            "skills": [{"skill_id": skill_id, "score": 100}],
+            "courses": [{"title": "Unmapped course", "skills": ["not in taxonomy"], "performance_score": 100}],
+        },
+    )
+    assert declared["current"] == 100
+
+    empty = analysis_for_profile(
+        "empty-score@example.com",
+        lambda skill_id: {
+            "skills": [],
+            "courses": [{"title": "Unmapped course", "skills": ["not in taxonomy"]}],
+            "projects": [],
+        },
+    )
+    assert empty["current"] == 0
+    assert 0 <= empty["current"] <= 100
+
+
+def setup_issue9_student(email):
+    token = register(email)
+    headers = {"Authorization": f"Bearer {token}"}
+    catalog = client.get("/api/catalog", headers=headers).json()
+    role = next(role for role in catalog["roles"] if role["name"] == "Data Analyst")
+    skill_ids = {skill["name"]: skill["id"] for skill in catalog["skills"]}
+    client.put("/api/target", headers=headers, json={"role_id": role["id"]})
+    return headers, skill_ids
+
+
+def test_profile_update_recalculates_existing_roadmap():
+    headers, skill_ids = setup_issue9_student("issue9-profile-recalc@example.com")
+    roadmap = client.post("/api/roadmap/generate", headers=headers).json()
+    sql = next(item for item in roadmap if item["skill"] == "SQL")
+    updated = client.put("/api/profile", headers=headers, json={
+        "weekly_hours": 5,
+        "skills": [{"skill_id": skill_ids["SQL"], "score": 60}],
+    })
+    assert updated.status_code == 200
+    report = client.get("/api/analysis", headers=headers).json()
+    assert next(gap for gap in report["gaps"] if gap["skill"] == "SQL")["current"] == 60
+    refreshed = client.get("/api/roadmap", headers=headers).json()
+    refreshed_sql = next(item for item in refreshed if item["skill"] == "SQL")
+    assert refreshed_sql["reason"].startswith("Your SQL score is 60/100")
+    assert refreshed_sql["id"] == sql["id"]
+
+
+def test_completion_updates_score_once_and_resequences_incomplete_items():
+    headers, _ = setup_issue9_student("issue9-completion-score@example.com")
+    roadmap = client.post("/api/roadmap/generate", headers=headers).json()
+    completed = roadmap[0]
+    before = client.get("/api/analysis", headers=headers).json()
+    result = client.patch(f"/api/roadmap/{completed['id']}", headers=headers, json={"status": "completed", "performance_score": 90})
+    assert result.status_code == 200
+    score = result.json()["updated_skill_score"]
+    assert score == 9
+    after = client.get("/api/analysis", headers=headers).json()
+    assert next(gap for gap in after["gaps"] if gap["skill_id"] == completed["skill_id"])["current"] > next(gap for gap in before["gaps"] if gap["skill_id"] == completed["skill_id"])["current"]
+    repeated = client.patch(f"/api/roadmap/{completed['id']}", headers=headers, json={"status": "completed", "performance_score": 90})
+    assert repeated.json()["updated_skill_score"] == score
+    refreshed = client.get("/api/roadmap", headers=headers).json()
+    assert next(item for item in refreshed if item["id"] == completed["id"])["status"] == "completed"
+    pending_items = [item for item in refreshed if item["status"] != "completed"]
+    ranked_ids = [gap["skill_id"] for gap in after["gaps"] if gap["gap"] > 0 and any(item["skill_id"] == gap["skill_id"] for item in pending_items)]
+    assert [item["skill_id"] for item in pending_items] == ranked_ids
+
+
+def test_only_approved_evidence_updates_score_and_approval_is_idempotent():
+    headers, _ = setup_issue9_student("issue9-evidence-score@example.com")
+    item = client.post("/api/roadmap/generate", headers=headers).json()[0]
+    evidence = client.post("/api/evidence", headers=headers, json={"item_id": item["id"], "url": "https://example.com/proof"}).json()
+    with SessionLocal() as db:
+        student = db.scalar(select(User).where(User.email == "issue9-evidence-score@example.com"))
+        assert db.scalar(select(UserSkill.score).where(UserSkill.user_id == student.id, UserSkill.skill_id == item["skill_id"])) is None
+        mentor = User(name="Issue9 Mentor", email="issue9-mentor@example.com", role="mentor", password_hash="unused")
+        db.add(mentor)
+        db.commit()
+        db.refresh(mentor)
+        from app.auth import issue_token
+        mentor_headers = {"Authorization": f"Bearer {issue_token(mentor)}"}
+    assert client.patch(f"/api/mentor/reviews/{evidence['id']}", headers=mentor_headers, json={"status": "rejected"}).status_code == 200
+    with SessionLocal() as db:
+        student = db.scalar(select(User).where(User.email == "issue9-evidence-score@example.com"))
+        assert db.scalar(select(UserSkill.score).where(UserSkill.user_id == student.id, UserSkill.skill_id == item["skill_id"])) is None
+    approved = client.patch(f"/api/mentor/reviews/{evidence['id']}", headers=mentor_headers, json={"status": "approved"})
+    assert approved.status_code == 200 and approved.json()["status"] == "approved"
+    with SessionLocal() as db:
+        student = db.scalar(select(User).where(User.email == "issue9-evidence-score@example.com"))
+        stored_score = db.scalar(select(UserSkill.score).where(UserSkill.user_id == student.id, UserSkill.skill_id == item["skill_id"]))
+        assert stored_score == 8
+    client.patch(f"/api/mentor/reviews/{evidence['id']}", headers=mentor_headers, json={"status": "approved"})
+    with SessionLocal() as db:
+        student = db.scalar(select(User).where(User.email == "issue9-evidence-score@example.com"))
+        assert db.scalar(select(UserSkill.score).where(UserSkill.user_id == student.id, UserSkill.skill_id == item["skill_id"])) == stored_score
+    refreshed = client.get("/api/roadmap", headers=headers).json()
+    completed_item = next(roadmap_item for roadmap_item in refreshed if roadmap_item["id"] == item["id"])
+    assert completed_item["status"] == "completed"
