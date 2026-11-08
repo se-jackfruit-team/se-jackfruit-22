@@ -1,4 +1,5 @@
 import re
+from typing import Literal
 
 from pydantic import BaseModel, Field, HttpUrl, field_validator
 
@@ -73,3 +74,7 @@ class RoleIn(BaseModel):
     name: str = Field(min_length=2, max_length=100)
     description: str = Field(min_length=1, max_length=1000)
     skills: dict[str, int]
+
+
+class UserRoleIn(BaseModel):
+    role: Literal["student", "mentor", "admin"]

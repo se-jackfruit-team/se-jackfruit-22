@@ -32,6 +32,7 @@
 |---|---|---|
 | 0.1 | 2026-11-05 | Initial SAD draft based on repository inspection and SRS_Project22.docx. |
 | 0.2 | 2026-11-05 | Added contents/history; converted use cases to UML notation; reviewed diagrams and interface/schema details against source. |
+| 0.3 | 2026-11-08 | Documented enforced role permissions, admin user-role management, self-role protection, and session expiry handling. |
 
 ## 1. Introduction and purpose
 
@@ -132,7 +133,7 @@ Student: registration/login; view catalog; save weekly hours, skill scores, cour
 
 Mentor/admin: view a shared pending-evidence queue and approve/reject with reviewer note.
 
-Admin: view role catalog and add a role with skill requirements.
+Admin: list users, assign student/mentor/admin roles to other users, view role catalog, and add a role with skill requirements. An admin cannot change their own role.
 
 ### 5.2 Incomplete or absent capabilities
 
@@ -500,6 +501,8 @@ Paths and access below are confirmed from backend/app/main.py. JSON is used unle
 | PATCH /api/mentor/reviews/{evidence_id} | Mentor/admin | approved/rejected status; reviewer_note | Updated evidence |
 | GET /api/admin/roles | Admin | None | Role array |
 | POST /api/admin/roles | Admin | name, description, skills object mapping skill names to scores | 201; role id/name/description |
+| GET /api/admin/users | Admin | None | User id, name, email, and role; password hashes are never returned |
+| PATCH /api/admin/users/{user_id}/role | Admin; target must not be current admin | role: student, mentor, or admin | Updated user summary; self-role change returns 403 |
 
 ### 10.1 Main payload shapes
 
@@ -531,15 +534,25 @@ The frontend API base is VITE_API_URL or relative /api. Backend CORS defaults to
 - Login verifies the hash and issues a JWT.
 - JWT algorithm is HS256; token expiry is one day.
 - Protected endpoints decode the token and load the current user.
-- Role dependencies gate student writes, mentor/admin review, and admin role creation.
+- Reusable role dependencies gate student-only workflows, mentor/admin evidence review, and admin catalog and account management.
+- Registration always creates a student; the request schema does not accept a role assignment. Admin role changes are validated against student/mentor/admin and cannot target the current admin account.
+- JWTs contain a user identifier and expiry, not an authoritative role claim. Each request loads the user and current role from the database.
 - Roadmap progress and evidence submission enforce that the item belongs to the authenticated student.
 - Mentor review queue is global, not filtered by assigned mentor; there is no mentor assignment table.
+
+Supported permissions:
+
+| Role | Permissions |
+|---|---|
+| Student | Read/update own profile, skill-gap analysis, target role, roadmap and progress, and own evidence; cannot access review or admin endpoints |
+| Mentor | Read shared pending evidence and approve/reject submissions; no assigned-student filtering exists in the MVP |
+| Admin | Mentor review permissions, read/create career-role catalog entries, list user account summaries, and change other users' roles |
 
 ## 13. Security and non-functional considerations
 
 ### 13.1 Existing safeguards
 
-Password hashing, bearer JWT authentication, role checks, Pydantic input constraints, duplicate registration/role checks, and roadmap ownership checks are present.
+Passwords are bcrypt-hashed. Bearer JWT authentication returns 401 for missing/invalid/expired credentials; role dependencies return 403 for authenticated users without permission. Pydantic constraints validate role values and request fields. User-facing APIs do not return password hashes. Student roadmap and evidence access is scoped to the authenticated user. The frontend uses role-specific navigation and clears expired sessions after a 401; these UI checks supplement backend authorization.
 
 ### 13.2 Limitations and risks
 

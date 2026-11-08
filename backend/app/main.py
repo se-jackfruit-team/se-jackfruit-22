@@ -12,7 +12,7 @@ from sqlalchemy.orm import Session
 from .auth import current_user, issue_token, require_role
 from .database import Base, SessionLocal, engine, get_db
 from .models import CareerRole, Evidence, GitHubConnection, RoleSkill, RoadmapItem, Skill, StudentExperience, User, UserSkill
-from .schemas import EvidenceIn, LoginIn, ProfileIn, RegisterIn, ReviewIn, RoleIn, StatusIn, TargetIn
+from .schemas import EvidenceIn, LoginIn, ProfileIn, RegisterIn, ReviewIn, RoleIn, StatusIn, TargetIn, UserRoleIn
 from .seed import CATALOG, seed_catalog
 
 Base.metadata.create_all(bind=engine)
@@ -418,6 +418,24 @@ def review(evidence_id: int, data: ReviewIn, db: Session = Depends(get_db), user
 @app.get("/api/admin/roles")
 def admin_roles(db: Session = Depends(get_db), user: User = Depends(require_role("admin"))):
     return catalog(db)["roles"]
+
+
+@app.get("/api/admin/users")
+def admin_users(db: Session = Depends(get_db), user: User = Depends(require_role("admin"))):
+    users = db.scalars(select(User).order_by(User.id)).all()
+    return [{"id": item.id, "name": item.name, "email": item.email, "role": item.role} for item in users]
+
+
+@app.patch("/api/admin/users/{user_id}/role")
+def update_user_role(user_id: int, data: UserRoleIn, db: Session = Depends(get_db), user: User = Depends(require_role("admin"))):
+    if user_id == user.id:
+        raise HTTPException(403, "You cannot change your own role")
+    target = db.get(User, user_id)
+    if not target:
+        raise HTTPException(404, "User not found")
+    target.role = data.role
+    db.commit()
+    return {"id": target.id, "name": target.name, "email": target.email, "role": target.role}
 
 
 @app.post("/api/admin/roles", status_code=201)
