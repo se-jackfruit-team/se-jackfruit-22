@@ -17,6 +17,7 @@ function App() {
   const [user, setUser] = useState(null)
   const [page, setPage] = useState('home')
   const [catalog, setCatalog] = useState({ roles: [], skills: [] })
+  const [learningResources, setLearningResources] = useState([])
   const [profile, setProfile] = useState({ weekly_hours: 5, skills: [], courses: [], projects: [] })
   const [analysis, setAnalysis] = useState(null)
   const [roadmap, setRoadmap] = useState([])
@@ -26,8 +27,8 @@ function App() {
   const [busy, setBusy] = useState(false)
 
   async function loadSession(activeToken = token) {
-    const [me, data] = await Promise.all([request('/me', activeToken), request('/catalog', activeToken)])
-    setUser(me); setCatalog(data)
+    const [me, data, resources] = await Promise.all([request('/me', activeToken), request('/catalog', activeToken), request('/learning-resources', activeToken)])
+    setUser(me); setCatalog(data); setLearningResources(resources)
     if (me.role === 'student') {
       const p = await request('/profile', activeToken)
       setProfile({ weekly_hours: p.weekly_hours, skills: p.skills, courses: p.courses || [], projects: p.projects || [] })
@@ -126,6 +127,7 @@ function App() {
         <NavItem active={page === 'profile'} onClick={() => setPage('profile')} icon="◎">My skills</NavItem>
         <NavItem active={page === 'gaps'} onClick={() => setPage('gaps')} icon="◫">Skill gaps</NavItem>
         <NavItem active={page === 'roadmap'} onClick={() => setPage('roadmap')} icon="↗">My roadmap <span className="nav-count">{roadmap.length}</span></NavItem>
+        <NavItem active={page === 'resources'} onClick={() => setPage('resources')} icon="R">Learning resources</NavItem>
       </nav> : <nav><NavItem active={page === 'home'} onClick={() => setPage('home')} icon="⌂">Overview</NavItem><NavItem active={page === 'reviews'} onClick={() => setPage('reviews')} icon="✓">Evidence reviews <span className="nav-count">{reviews.length}</span></NavItem>{user?.role === 'admin' && <NavItem active={page === 'admin'} onClick={() => setPage('admin')} icon="⚙">Role catalog</NavItem>}</nav>}
       <div className="sidebar-bottom"><div className="help-card"><div className="help-icon">✳</div><strong>Small steps add up.</strong><p>Keep learning at your own pace. Your path adapts as you do.</p></div><button className="profile-mini" onClick={signOut}><span className="avatar">{user?.name?.[0]?.toUpperCase()}</span><span><strong>{user?.name}</strong><small>{user?.role} · Sign out</small></span><span className="logout">↗</span></button></div>
     </aside>
@@ -135,6 +137,7 @@ function App() {
         {user?.role === 'student' && page === 'profile' && <ProfilePage catalog={catalog} profile={profile} setProfile={setProfile} onSubmit={saveProfile} busy={busy} />}
         {user?.role === 'student' && page === 'gaps' && <GapPage catalog={catalog} analysis={analysis} onChoose={chooseRole} onGenerate={generateRoadmap} busy={busy} />}
         {user?.role === 'student' && page === 'roadmap' && <RoadmapPage roadmap={roadmap} evidence={evidence} onProgress={progress} onEvidence={submitEvidence} busy={busy} />}
+        {user?.role === 'student' && page === 'resources' && <LearningResourcesPage resources={learningResources} skills={catalog.skills} />}
         {(user?.role === 'mentor' || user?.role === 'admin') && page === 'reviews' && <ReviewsPage reviews={reviews} onReview={review} />}
         {user?.role === 'admin' && page === 'admin' && <AdminPage catalog={catalog} token={token} reload={loadSession} act={act} />}
       </div>
@@ -148,6 +151,13 @@ function AuthPage({ onSubmit, message, busy }) {
 }
 
 function NavItem({ active, onClick, icon, children }) { return <button onClick={onClick} className={`nav-item ${active ? 'active' : ''}`}><span className="nav-icon">{icon}</span>{children}</button> }
+
+function LearningResourcesPage({ resources, skills }) {
+  const [skillId, setSkillId] = useState('')
+  const [resourceType, setResourceType] = useState('')
+  const filtered = resources.filter(item => (!skillId || String(item.skill_id) === skillId) && (!resourceType || item.resource_type === resourceType))
+  return <><div className="panel resource-catalog-intro"><div className="eyebrow">CURATED LEARNING LIBRARY</div><h2>Find a resource for your next step.</h2><p>Browse courses, tutorials, videos, and certifications selected for the skills in your learning paths.</p><div className="resource-filters"><label>Skill<select value={skillId} onChange={e => setSkillId(e.target.value)}><option value="">All skills</option>{skills.map(skill => <option key={skill.id} value={skill.id}>{skill.name}</option>)}</select></label><label>Type<select value={resourceType} onChange={e => setResourceType(e.target.value)}><option value="">All types</option>{['Course','Tutorial','Video','Certification'].map(type => <option key={type}>{type}</option>)}</select></label></div></div>{filtered.length ? <div className="learning-resource-grid">{filtered.map(item => <article className="panel learning-resource-card" key={item.id}><div className="resource-card-tags"><span>{item.skill}</span><span>{item.resource_type}</span><span>{item.difficulty}</span></div><h3>{item.title}</h3><p>{item.description}</p><a className="button button-outline" href={item.url} target="_blank" rel="noreferrer">Open resource ↗</a></article>)}</div> : <div className="empty-state"><h3>No matching resources yet.</h3><p>Try another skill or type filter.</p></div>}</>
+}
 
 function StudentHome({ user, analysis, roadmap, completion, evidence, setPage }) {
   const next = roadmap.find((x) => x.status !== 'completed')
@@ -181,8 +191,8 @@ function AdminPage({ catalog, token, reload, act }) {
   return <div className="admin-page"><div className="panel"><div className="eyebrow">ROLE AND SKILL CATALOG</div><h3>Starter career paths</h3><p>The catalog supplies the role requirements used in each gap report. These scores are example values for this MVP.</p>{(catalog.adminRoles||[]).map(r=><div className="admin-role" key={r.id}><strong>{r.name}</strong><span>{r.description}</span><small>{r.skills.map(s=>`${s.name} ${s.required_score}`).join(' · ')}</small></div>)}</div><div className="panel admin-create"><div className="eyebrow">ADD A ROLE</div><h3>Grow the catalog.</h3><p>Add role skills as a JSON object, with each required proficiency score from 0 to 100.</p><form onSubmit={e=>{e.preventDefault();const d=new FormData(e.currentTarget);act(async()=>{await request('/admin/roles',token,{method:'POST',body:JSON.stringify({name:d.get('name'),description:d.get('description'),skills:JSON.parse(d.get('skills'))})});await reload() },'Role added.') }}><label>Role name<input name="name" required minLength="2" placeholder="Product Designer" /></label><label>Description<input name="description" required placeholder="What this role does" /></label><label>Skill requirements<input name="skills" required defaultValue={'{"UX Research": 60, "Prototyping": 50}'} /></label><button className="button button-dark">Add role →</button></form></div></div>
 }
 
-function pageTitle(page, role) { if(role!=='student') return page==='admin'?'Role catalog':'Evidence reviews'; return ({home:'Overview',profile:'My skills',gaps:'Skill gaps',roadmap:'My roadmap'})[page]||'Overview' }
-function pageHeading(page,name,role) { if(role!=='student') return page==='admin'?'A growing catalogue.':'Progress worth recognising.'; return ({home:`Welcome back, ${name?.split(' ')[0]||'there'}.`,profile:'A little about your skills.',gaps:'See where you could grow.',roadmap:'Your path is taking shape.'})[page]||'Welcome.' }
-function pageSubtitle(page,role) { if(role!=='student') return page==='admin'?'Maintain the starter roles and requirements students use to plan.':'Review student evidence and leave a clear decision.'; return ({home:'Every journey is different. Yours starts right where you are.',profile:'There’s no perfect score. Just an honest place to begin.',gaps:'A gap isn’t a setback. It’s a direction.',roadmap:'A thoughtful next step, picked just for you.'})[page]||'' }
+function pageTitle(page, role) { if(role!=='student') return page==='admin'?'Role catalog':'Evidence reviews'; return ({home:'Overview',profile:'My skills',gaps:'Skill gaps',roadmap:'My roadmap',resources:'Learning resources'})[page]||'Overview' }
+function pageHeading(page,name,role) { if(role!=='student') return page==='admin'?'A growing catalogue.':'Progress worth recognising.'; return ({home:`Welcome back, ${name?.split(' ')[0]||'there'}.`,profile:'A little about your skills.',gaps:'See where you could grow.',roadmap:'Your path is taking shape.',resources:'A library for your learning.'})[page]||'Welcome.' }
+function pageSubtitle(page,role) { if(role!=='student') return page==='admin'?'Maintain the starter roles and requirements students use to plan.':'Review student evidence and leave a clear decision.'; return ({home:'Every journey is different. Yours starts right where you are.',profile:'There’s no perfect score. Just an honest place to begin.',gaps:'A gap isn’t a setback. It’s a direction.',roadmap:'A thoughtful next step, picked just for you.',resources:'Explore curated learning materials by skill and type.'})[page]||'' }
 
 export default App
