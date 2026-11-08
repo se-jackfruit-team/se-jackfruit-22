@@ -205,6 +205,73 @@ def test_students_cannot_read_another_students_private_profile_or_roadmap():
     assert client.get("/api/profile", headers=second_headers).json()["email"] == "private-two@example.com"
     assert client.get("/api/roadmap", headers=second_headers).json() == []
     assert client.patch(f"/api/roadmap/{roadmap[0]['id']}", headers=second_headers, json={"status": "completed"}).status_code == 404
+def learning_resource_payload():
+    skills = client.get("/api/catalog").json()["skills"]
+    python = next(skill for skill in skills if skill["name"] == "Python")
+    return {"title": "Test Python course", "description": "Learn Python basics", "skill_id": python["id"], "url": "https://example.com/python", "resource_type": "Course", "difficulty": "Beginner"}
+
+
+def token_for_role(role, email):
+    with SessionLocal() as db:
+        user = User(name=role.title(), email=email, role=role, password_hash="unused")
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+        from app.auth import issue_token
+
+        return issue_token(user)
+
+
+def test_learning_resource_list_get_and_filters():
+    resources = client.get("/api/learning-resources")
+    assert resources.status_code == 200
+    assert resources.json()
+    resource = resources.json()[0]
+    assert {"title", "description", "skill_id", "skill", "url", "resource_type", "difficulty"} <= resource.keys()
+    assert client.get(f"/api/learning-resources/{resource['id']}").json() == resource
+    by_skill = client.get("/api/learning-resources", params={"skill_id": resource["skill_id"]}).json()
+    assert by_skill and all(item["skill_id"] == resource["skill_id"] for item in by_skill)
+    by_type = client.get("/api/learning-resources", params={"resource_type": resource["resource_type"]}).json()
+    assert by_type and all(item["resource_type"] == resource["resource_type"] for item in by_type)
+    assert client.get("/api/learning-resources", params={"resource_type": "book"}).status_code == 422
+    assert client.get("/api/learning-resources/999999").status_code == 404
+
+
+def test_admin_can_create_update_and_delete_learning_resource():
+    headers = {"Authorization": f"Bearer {token_for_role('admin', 'resource-admin@example.com')}"}
+    payload = learning_resource_payload()
+    created = client.post("/api/learning-resources", headers=headers, json=payload)
+    assert created.status_code == 201
+    item = created.json()
+    assert item["title"] == payload["title"] and item["skill"] == "Python"
+    payload.update({"title": "Updated Python tutorial", "resource_type": "Tutorial", "difficulty": "Intermediate"})
+    updated = client.put(f"/api/learning-resources/{item['id']}", headers=headers, json=payload)
+    assert updated.status_code == 200
+    assert updated.json()["title"] == payload["title"]
+    assert updated.json()["resource_type"] == "Tutorial"
+    assert client.delete(f"/api/learning-resources/{item['id']}", headers=headers).json() == {"deleted": True}
+    assert client.get(f"/api/learning-resources/{item['id']}").status_code == 404
+    assert client.put(f"/api/learning-resources/{item['id']}", headers=headers, json=payload).status_code == 404
+    assert client.delete(f"/api/learning-resources/{item['id']}", headers=headers).status_code == 404
+
+
+def test_learning_resource_writes_require_admin():
+    payload = learning_resource_payload()
+    student = {"Authorization": f"Bearer {register('resource-student@example.com')}"}
+    resource_id = client.get("/api/learning-resources").json()[0]["id"]
+    assert client.post("/api/learning-resources", headers=student, json=payload).status_code == 403
+    assert client.put(f"/api/learning-resources/{resource_id}", headers=student, json=payload).status_code == 403
+    assert client.delete(f"/api/learning-resources/{resource_id}", headers=student).status_code == 403
+    assert client.post("/api/learning-resources", json=payload).status_code == 401
+
+
+def test_learning_resource_validation_rejects_invalid_type_and_skill():
+    headers = {"Authorization": f"Bearer {token_for_role('admin', 'resource-validation-admin@example.com')}"}
+    payload = learning_resource_payload()
+    invalid_type = {**payload, "resource_type": "Book"}
+    assert client.post("/api/learning-resources", headers=headers, json=invalid_type).status_code == 422
+    invalid_skill = {**payload, "skill_id": 999999}
+    assert client.post("/api/learning-resources", headers=headers, json=invalid_skill).status_code == 422
 def analysis_for_profile(email, profile):
     token = register(email)
     headers = {"Authorization": f"Bearer {token}"}
