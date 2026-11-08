@@ -1,7 +1,7 @@
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .models import CareerRole, RoleSkill, Skill
+from .models import CareerRole, LearningResource, RoleSkill, Skill
 
 
 CATALOG = {
@@ -36,4 +36,17 @@ def seed_catalog(db: Session):
             link = db.scalar(select(RoleSkill).where(RoleSkill.role_id == role.id, RoleSkill.skill_id == skill.id))
             if not link:
                 db.add(RoleSkill(role_id=role.id, skill_id=skill.id, required_score=score))
+    resources = [
+        ("Python Tutorial", "Official introduction to Python syntax and core concepts.", "Python", "https://docs.python.org/3/tutorial/", "Tutorial", "Beginner"),
+        ("JavaScript Guide", "A practical guide to the JavaScript language.", "JavaScript", "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide", "Tutorial", "Beginner"),
+        ("SQLBolt Lessons", "Interactive lessons for learning SQL queries.", "SQL", "https://sqlbolt.com/", "Course", "Beginner"),
+        ("Python for Beginners", "A beginner-friendly video introduction to Python programming.", "Python", "https://www.youtube.com/watch?v=rfscVS0vtbw", "Video", "Beginner"),
+        ("React Learn", "Official React learning materials and interactive examples.", "React", "https://react.dev/learn", "Course", "Beginner"),
+        ("Machine Learning with Python", "Scikit-learn documentation tutorials for machine learning.", "Machine Learning", "https://scikit-learn.org/stable/tutorial/", "Tutorial", "Intermediate"),
+        ("PCEP Certification", "Entry-level Python certification information and preparation.", "Python", "https://pythoninstitute.org/pcep", "Certification", "Beginner"),
+    ]
+    for title, description, skill_name, url, resource_type, difficulty in resources:
+        skill = db.scalar(select(Skill).where(Skill.name == skill_name))
+        if skill and not db.scalar(select(LearningResource).where(LearningResource.title == title)):
+            db.add(LearningResource(title=title, description=description, skill_id=skill.id, url=url, resource_type=resource_type, difficulty=difficulty))
     db.commit()

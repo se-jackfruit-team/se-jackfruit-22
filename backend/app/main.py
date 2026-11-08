@@ -11,6 +11,8 @@ from sqlalchemy.orm import Session
 
 from .auth import current_user, issue_token, require_role
 from .database import Base, SessionLocal, engine, get_db
+from .models import CareerRole, Evidence, LearningResource, RoleSkill, RoadmapItem, Skill, StudentExperience, User, UserSkill
+from .schemas import EvidenceIn, LearningResourceIn, LoginIn, ProfileIn, RegisterIn, ReviewIn, RoleIn, StatusIn, TargetIn
 from .models import CareerRole, Evidence, GitHubConnection, RoleSkill, RoadmapItem, Skill, StudentExperience, User, UserSkill
 from .schemas import EvidenceIn, LoginIn, ProfileIn, RegisterIn, ReviewIn, RoleIn, StatusIn, TargetIn
 from .seed import CATALOG, seed_catalog
@@ -78,6 +80,72 @@ def catalog(db: Session = Depends(get_db)):
     skills = db.scalars(select(Skill).order_by(Skill.name)).all()
     roles = db.scalars(select(CareerRole).order_by(CareerRole.name)).all()
     return {"skills": [{"id": s.id, "name": s.name} for s in skills], "roles": [{"id": r.id, "name": r.name, "description": r.description, "skills": [{"name": link.skill.name, "required_score": link.required_score} for link in db.scalars(select(RoleSkill).where(RoleSkill.role_id == r.id)).all()]} for r in roles]}
+
+
+def learning_resource_json(resource: LearningResource):
+    return {"id": resource.id, "title": resource.title, "description": resource.description, "skill_id": resource.skill_id, "skill": resource.skill.name, "url": resource.url, "resource_type": resource.resource_type, "difficulty": resource.difficulty}
+
+
+@app.get("/api/learning-resources")
+def list_learning_resources(skill_id: int | None = None, resource_type: str | None = None, db: Session = Depends(get_db)):
+    query = select(LearningResource).order_by(LearningResource.title)
+    if skill_id is not None:
+        query = query.where(LearningResource.skill_id == skill_id)
+    if resource_type is not None:
+        if resource_type not in {"Course", "Tutorial", "Video", "Certification"}:
+            raise HTTPException(422, "Unsupported resource type")
+        query = query.where(LearningResource.resource_type == resource_type)
+    return [learning_resource_json(item) for item in db.scalars(query).all()]
+
+
+@app.get("/api/learning-resources/{resource_id}")
+def get_learning_resource(resource_id: int, db: Session = Depends(get_db)):
+    resource = db.get(LearningResource, resource_id)
+    if not resource:
+        raise HTTPException(404, "Learning resource not found")
+    return learning_resource_json(resource)
+
+
+def save_learning_resource(resource: LearningResource, data: LearningResourceIn, db: Session):
+    if not db.get(Skill, data.skill_id):
+        raise HTTPException(422, "Related skill not found")
+    resource.title = data.title.strip()
+    resource.description = data.description.strip()
+    resource.skill_id = data.skill_id
+    resource.url = str(data.url)
+    resource.resource_type = data.resource_type
+    resource.difficulty = data.difficulty
+
+
+@app.post("/api/learning-resources", status_code=201)
+def create_learning_resource(data: LearningResourceIn, db: Session = Depends(get_db), user: User = Depends(require_role("admin"))):
+    resource = LearningResource()
+    save_learning_resource(resource, data, db)
+    db.add(resource)
+    db.commit()
+    db.refresh(resource)
+    return learning_resource_json(resource)
+
+
+@app.put("/api/learning-resources/{resource_id}")
+def update_learning_resource(resource_id: int, data: LearningResourceIn, db: Session = Depends(get_db), user: User = Depends(require_role("admin"))):
+    resource = db.get(LearningResource, resource_id)
+    if not resource:
+        raise HTTPException(404, "Learning resource not found")
+    save_learning_resource(resource, data, db)
+    db.commit()
+    db.refresh(resource)
+    return learning_resource_json(resource)
+
+
+@app.delete("/api/learning-resources/{resource_id}")
+def delete_learning_resource(resource_id: int, db: Session = Depends(get_db), user: User = Depends(require_role("admin"))):
+    resource = db.get(LearningResource, resource_id)
+    if not resource:
+        raise HTTPException(404, "Learning resource not found")
+    db.delete(resource)
+    db.commit()
+    return {"deleted": True}
 
 
 @app.get("/api/profile")

@@ -73,3 +73,30 @@ class RoleIn(BaseModel):
     name: str = Field(min_length=2, max_length=100)
     description: str = Field(min_length=1, max_length=1000)
     skills: dict[str, int]
+
+
+RESOURCE_TYPES = {"Course", "Tutorial", "Video", "Certification"}
+RESOURCE_DIFFICULTIES = {"Beginner", "Intermediate", "Advanced"}
+
+
+class LearningResourceIn(BaseModel):
+    title: str = Field(min_length=1, max_length=160)
+    description: str = Field(default="", max_length=2000)
+    skill_id: int
+    url: HttpUrl
+    resource_type: str
+    difficulty: str
+
+    @field_validator("resource_type")
+    @classmethod
+    def validate_resource_type(cls, value: str):
+        if value not in RESOURCE_TYPES:
+            raise ValueError("Type must be Course, Tutorial, Video, or Certification")
+        return value
+
+    @field_validator("difficulty")
+    @classmethod
+    def validate_difficulty(cls, value: str):
+        if value not in RESOURCE_DIFFICULTIES:
+            raise ValueError("Difficulty must be Beginner, Intermediate, or Advanced")
+        return value
