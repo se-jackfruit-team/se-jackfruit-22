@@ -1,4 +1,5 @@
 import os
+import bcrypt
 os.environ["DATABASE_URL"] = "sqlite:///./test_upskill.db"
 os.environ["SECRET_KEY"] = "test-secret-that-is-long-and-only-used-for-tests"
 
@@ -21,6 +22,20 @@ client = TestClient(app)
 def register(email="student@example.com"):
     response = client.post("/api/auth/register", json={"name": "Sam Student", "email": email, "password": "student-password-123"})
     assert response.status_code == 201, response.text
+    return response.json()["token"]
+
+
+def create_account(email, role, password="test-password-123"):
+    with SessionLocal() as db:
+        user = User(name=role.title(), email=email, role=role, password_hash=bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode())
+        db.add(user)
+        db.commit()
+    return password
+
+
+def login(email, password):
+    response = client.post("/api/auth/login", json={"email": email, "password": password})
+    assert response.status_code == 200, response.text
     return response.json()["token"]
 
 
@@ -128,6 +143,68 @@ def test_only_admin_can_add_career_roles():
     assert created.json()["name"] == "Product Designer"
 
 
+def test_student_cannot_select_or_escalate_own_role():
+    response = client.post("/api/auth/register", json={"name": "Role Student", "email": "role-payload@example.com", "password": "student-password-123", "role": "admin"})
+    assert response.status_code == 201
+    token = response.json()["token"]
+    assert response.json()["user"]["role"] == "student"
+    headers = {"Authorization": f"Bearer {token}"}
+    assert client.get("/api/me", headers=headers).json()["role"] == "student"
+    assert client.patch("/api/admin/users/1/role", headers=headers, json={"role": "admin"}).status_code == 403
+
+
+def test_admin_user_management_and_self_role_protection():
+    create_account("manage-admin@example.com", "admin")
+    create_account("manage-student@example.com", "student")
+    admin_token = login("manage-admin@example.com", "test-password-123")
+    headers = {"Authorization": f"Bearer {admin_token}"}
+    users = client.get("/api/admin/users", headers=headers)
+    assert users.status_code == 200
+    assert all("password_hash" not in item for item in users.json())
+    student = next(item for item in users.json() if item["email"] == "manage-student@example.com")
+    changed = client.patch(f"/api/admin/users/{student['id']}/role", headers=headers, json={"role": "mentor"})
+    assert changed.status_code == 200 and changed.json()["role"] == "mentor"
+    assert client.patch(f"/api/admin/users/{student['id']}/role", headers=headers, json={"role": "root"}).status_code == 422
+    own = next(item for item in users.json() if item["email"] == "manage-admin@example.com")
+    assert client.patch(f"/api/admin/users/{own['id']}/role", headers=headers, json={"role": "student"}).status_code == 403
+
+
+def test_each_role_authenticates_and_only_receives_permitted_access():
+    for role in ("student", "mentor", "admin"):
+        email = f"{role}-auth@example.com"
+        create_account(email, role)
+        token = login(email, "test-password-123")
+        headers = {"Authorization": f"Bearer {token}"}
+        assert client.get("/api/me", headers=headers).json()["role"] == role
+        if role == "student":
+            assert client.get("/api/profile", headers=headers).status_code == 200
+            assert client.get("/api/admin/users", headers=headers).status_code == 403
+        elif role == "mentor":
+            assert client.get("/api/mentor/reviews", headers=headers).status_code == 200
+            assert client.get("/api/admin/users", headers=headers).status_code == 403
+        else:
+            assert client.get("/api/admin/roles", headers=headers).status_code == 200
+            assert client.get("/api/admin/users", headers=headers).status_code == 200
+
+
+def test_missing_and_invalid_tokens_return_401():
+    assert client.get("/api/me").status_code == 401
+    assert client.get("/api/profile", headers={"Authorization": "Bearer not-a-valid-token"}).status_code == 401
+
+
+def test_students_cannot_read_another_students_private_profile_or_roadmap():
+    first = register("private-one@example.com")
+    second = register("private-two@example.com")
+    first_headers = {"Authorization": f"Bearer {first}"}
+    second_headers = {"Authorization": f"Bearer {second}"}
+    catalog = client.get("/api/catalog", headers=first_headers).json()
+    role = catalog["roles"][0]
+    client.put("/api/target", headers=first_headers, json={"role_id": role["id"]})
+    roadmap = client.post("/api/roadmap/generate", headers=first_headers).json()
+    assert roadmap
+    assert client.get("/api/profile", headers=second_headers).json()["email"] == "private-two@example.com"
+    assert client.get("/api/roadmap", headers=second_headers).json() == []
+    assert client.patch(f"/api/roadmap/{roadmap[0]['id']}", headers=second_headers, json={"status": "completed"}).status_code == 404
 def learning_resource_payload():
     skills = client.get("/api/catalog").json()["skills"]
     python = next(skill for skill in skills if skill["name"] == "Python")

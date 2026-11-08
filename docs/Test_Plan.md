@@ -34,6 +34,7 @@
 |---|---|---|
 | 0.1 | 2026-11-05 | Initial Test Plan with 51 planned cases and blank execution results. |
 | 0.2 | 2026-11-05 | Added contents/history; improved case table layout; reconciled documented contracts with inspected source while preserving all cases and expected results. |
+| 0.3 | 2026-11-08 | Added role-based account administration and privilege-escalation cases for Issue #13. |
 
 ## 1. Testing objectives
 
@@ -52,7 +53,7 @@
 - UC-03: Select a target role and view skill-gap analysis.
 - UC-04: Generate roadmap and update milestone progress.
 - UC-05: Submit evidence and process mentor/admin review.
-- UC-06: Admin views and creates career roles.
+- UC-06: Admin views and creates career roles and manages account roles.
 
 Each use case has at least eight test cases below. The expected results describe current code behavior, not a change to the SRS.
 
@@ -213,6 +214,14 @@ All cases below are planned and unexecuted. Actual Result and Pass/Fail are inte
 | TC-49 | **Preconditions:** Student token<br>**Steps:** POST /api/admin/roles<br>**Test data:** Otherwise valid role payload | HTTP 403 |  |  |
 | TC-50 | **Preconditions:** Admin token<br>**Steps:** POST role with missing/invalid required fields<br>**Test data:** Missing name or skills not an object | HTTP 422 validation error |  |  |
 | TC-51 | **Preconditions:** Admin token; role not previously present<br>**Steps:** Create role, then GET /api/catalog<br>**Test data:** New role with a new skill | HTTP 201 on create; catalog includes created role and skill requirement |  |  |
+| TC-52 | **Preconditions:** Student, mentor, and admin accounts exist<br>**Steps:** Log in with each role<br>**Test data:** Valid credentials | HTTP 200 and role-specific user returned for all roles |  |  |
+| TC-53 | **Preconditions:** Admin token<br>**Steps:** GET /api/admin/users<br>**Test data:** Existing accounts | HTTP 200 with id/name/email/role only; no password hashes |  |  |
+| TC-54 | **Preconditions:** Admin and student accounts exist<br>**Steps:** PATCH another user's role to mentor<br>**Test data:** role mentor | HTTP 200; subsequent login/session identifies mentor role |  |  |
+| TC-55 | **Preconditions:** Admin token<br>**Steps:** PATCH own role<br>**Test data:** role student | HTTP 403; admin role remains unchanged |  |  |
+| TC-56 | **Preconditions:** Student token<br>**Steps:** POST registration with role admin or PATCH admin role endpoint<br>**Test data:** Attempted role escalation | Registration remains student and admin API returns HTTP 403 |  |  |
+| TC-57 | **Preconditions:** No token or invalid token<br>**Steps:** GET /api/me or protected profile<br>**Test data:** Missing/invalid bearer credential | HTTP 401 |  |  |
+| TC-58 | **Preconditions:** Student token<br>**Steps:** Read/change admin resources or mentor review queue<br>**Test data:** Valid student token | HTTP 403 |  |  |
+| TC-59 | **Preconditions:** Two student accounts; first has profile and roadmap<br>**Steps:** Second reads its own profile/roadmap and attempts first student's item update<br>**Test data:** First student's item id | Only second student's data is returned; cross-student update returns HTTP 404 |  |  |
 
 ## 9. Requirements-to-test traceability
 
@@ -231,7 +240,7 @@ The test IDs below are planned coverage. “Not implemented” means the require
 | REQ-7 | Upload/link proof and automatic/mentor verification | TC-34 to TC-43 | Partially implemented: URL/note and manual mentor/admin review |
 | REQ-8 | Periodic recalculation and resequencing | TC-31 | Partially implemented: score changes on completion; no periodic/automatic roadmap update |
 | REQ-9 | Reminders and milestone alerts | None | Missing |
-| REQ-10 | Assigned mentor review; admin catalog and skill list | TC-40 to TC-51 | Partially implemented: shared queue and create-role path; no assignment or skill-management UI |
+| REQ-10 | Assigned mentor review; admin catalog and skill list | TC-40 to TC-59 | Partially implemented: shared queue, role catalog creation, and admin account-role management; no assignment or standalone skill-management UI |
 
 ### 9.1 Test coverage gaps
 
@@ -256,5 +265,12 @@ Do not put credentials, API keys, or student personal data in issue descriptions
 
 ## 11. Test execution record
 
-No tests were executed during preparation of this Test Plan. The case-level Actual Result and Pass/Fail cells are blank by design. Fill these fields only after executing the corresponding case.
+The original case-level results below remain blank because the Issue #13 verification run executed the full automated suite as a group rather than recording each planned case separately.
+
+| Run date | Command | Result |
+|---|---|---|
+| 2026-11-08 | `python -m pytest -q` from `backend` using the repository virtual environment | 12 passed; one Starlette/httpx deprecation warning |
+| 2026-11-08 | `npm.cmd run build` from `frontend` | Passed; Vite production build generated `dist/` |
+
+The frontend build initially hit a workspace ancestor access restriction in the sandbox; it completed successfully after the approved outside-sandbox retry. No browser/manual tests were performed.
 

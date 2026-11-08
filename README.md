@@ -19,48 +19,46 @@ The recommendation engine uses a transparent adaptive scoring system by default.
 
 ## Run locally on Windows PowerShell
 
-### 1. Start the API
+Run the backend and frontend in two separate PowerShell windows. Keep both windows open while using the app; press **Ctrl+C** in each window to stop its server.
+
+### 1. Start the API (PowerShell window 1)
+
+Run these commands from the repository root. The setup installs backend dependencies into the project virtual environment. If the environment already exists and dependencies are installed, you can skip the first three commands.
 
 ```powershell
-
-
+cd "C:\Users\mahat\OneDrive\Desktop\se\se-jackfruit-22"
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-$env:SECRET_KEY = "local-demo-key-replace-with-a-long-random-value"
-# Optional: enables LLM-generated project ideas (OpenAI API usage may incur charges)
-$env:OPENAI_API_KEY = "<your OpenAI API key>"
-$env:OPENAI_MODEL = "gpt-6-luna"
-python -m uvicorn app.main:app --reload
+python -m pip install -r backend\requirements.txt
+
+# Local demo only. Use a unique, long secret outside local development.
+$env:SECRET_KEY = "local-run-only-pathfinder-2026-change-before-deployment"
+$env:ADMIN_EMAIL = "admin@local.test"
+$env:ADMIN_PASSWORD = "AdminDemo!2026"
+$env:MENTOR_EMAIL = "mentor@local.test"
+$env:MENTOR_PASSWORD = "MentorDemo!2026"
+
+Set-Location backend
+python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-If PowerShell blocks virtual-environment activation, run the commands without activation using `\.venv\Scripts\python.exe -m pip install -r requirements.txt` and `\.venv\Scripts\python.exe -m uvicorn app.main:app --reload`.
+If virtual-environment activation is blocked, use `\.venv\Scripts\python.exe` in place of `python`. If you use Miniconda instead, run Uvicorn with that Python executable while your working directory is `backend`.
 
-The API listens at `http://localhost:8000`. Visit `http://localhost:8000/docs` to inspect its interactive API documentation. SQLite creates `backend/upskill.db` on first start; `.gitignore` keeps local databases out of Git.
+The API listens at `http://127.0.0.1:8000`; interactive API docs are at `http://127.0.0.1:8000/docs`. SQLite uses `backend/upskill.db` when the API is started from the `backend` directory. Mentor and admin accounts are created at startup only if their email addresses do not already exist; setting these variables does not reset an existing account's password. Student accounts are created from the sign-up screen.
 
-To make a mentor and admin login for a local demo, stop the server and set these before starting it again. Use passwords of at least 12 characters. These accounts are created only when their email does not already exist.
-
-```powershell
-$env:MENTOR_EMAIL = "mentor@example.com"
-$env:MENTOR_PASSWORD = "local-mentor-password"
-$env:ADMIN_EMAIL = "admin@example.com"
-$env:ADMIN_PASSWORD = "local-admin-password"
-python -m uvicorn app.main:app --reload
-```
-
-Student accounts are created from the sign-up screen. For a quick mentor/admin demo, open a private browser window for each account, or sign out before logging in as another role.
-
-### 2. Start the web app
-
-Open a second PowerShell terminal from the repository root:
+### 2. Start the web app (PowerShell window 2)
 
 ```powershell
-cd frontend
+cd "C:\Users\mahat\OneDrive\Desktop\se\se-jackfruit-22\frontend"
 npm install
-npm run dev
+npm.cmd run dev -- --host 127.0.0.1 --port 5173
 ```
 
-Open the local URL printed by Vite (normally `http://localhost:5173`). The Vite development server connects to the API at `http://localhost:8000/api`.
+Open `http://127.0.0.1:5173`. The Vite development server connects to the API at `http://127.0.0.1:8000/api`. Sign in with the mentor/admin demo credentials above to inspect their role-specific workspaces; sign out before switching accounts.
+
+The demo secret and passwords are for localhost use only. Do not use them outside a local demo or expose them in a public deployment.
+
+Optional: to enable LLM-generated project ideas, set `OPENAI_API_KEY` and `OPENAI_MODEL` (default `gpt-6-luna`) in the backend window before starting the API. OpenAI API usage may incur charges.
 
 ## Verify
 
@@ -90,7 +88,7 @@ Invoke-RestMethod http://localhost:8000/api/health
 4. Open **My roadmap**. Use its learning resources, try the suggested projects, review optional certification paths, and rate performance when completing milestones. The app updates the skill estimate and adjusts the next recommendations.
 5. Submit a project or certificate URL for mentor review. The evidence stays attached to the student account.
 
-Mentors see pending submissions and can approve or request changes. Approval completes the linked roadmap step. Admins can view the starter role catalog and add roles with a name, description, and JSON skill-score map (for example `{"Python": 70, "SQL": 45}`).
+Mentors see pending submissions and can approve or request changes. Approval completes the linked roadmap step. Admins can view the starter role catalog, add roles with a name, description, and JSON skill-score map (for example `{"Python": 70, "SQL": 45}`), and assign student/mentor/admin roles to other accounts. An admin cannot change their own role. Registration always creates a student account; role claims from registration requests are ignored.
 
 ## MVP scope and current limitations
 

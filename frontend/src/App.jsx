@@ -7,6 +7,7 @@ async function request(path, token, options = {}) {
     ...options,
     headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...options.headers },
   })
+  if (response.status === 401 && token) window.dispatchEvent(new Event('auth:expired'))
   const data = await response.json().catch(() => ({}))
   if (!response.ok) throw new Error(data.detail || 'Something went wrong. Please try again.')
   return data
@@ -23,6 +24,7 @@ function App() {
   const [roadmap, setRoadmap] = useState([])
   const [evidence, setEvidence] = useState([])
   const [reviews, setReviews] = useState([])
+  const [adminUsers, setAdminUsers] = useState([])
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
 
@@ -38,12 +40,24 @@ function App() {
       }
     } else if (me.role === 'mentor' || me.role === 'admin') {
       setReviews(await request('/mentor/reviews', activeToken))
-      if (me.role === 'admin') setCatalog({ ...data, adminRoles: await request('/admin/roles', activeToken) })
+      if (me.role === 'admin') {
+        const [adminRoles, users] = await Promise.all([request('/admin/roles', activeToken), request('/admin/users', activeToken)])
+        setCatalog({ ...data, adminRoles })
+        setAdminUsers(users)
+      }
     }
   }
 
   useEffect(() => {
-    if (token) loadSession().catch((err) => { setMessage(err.message); localStorage.removeItem('upskill-token'); setToken(null) })
+    function expireSession() {
+      localStorage.removeItem('upskill-token')
+      setToken(null)
+      setUser(null)
+      setMessage('Your session has expired. Please sign in again.')
+    }
+    window.addEventListener('auth:expired', expireSession)
+    if (token) loadSession().catch((err) => setMessage(err.message))
+    return () => window.removeEventListener('auth:expired', expireSession)
   }, [token])
 
   async function act(fn, success = '') {
@@ -155,7 +169,7 @@ function App() {
         {user?.role === 'student' && page === 'roadmap' && <RoadmapPage roadmap={roadmap} evidence={evidence} onProgress={progress} onEvidence={submitEvidence} busy={busy} />}
         {user?.role === 'student' && page === 'resources' && <LearningResourcesPage resources={learningResources} skills={catalog.skills} />}
         {(user?.role === 'mentor' || user?.role === 'admin') && page === 'reviews' && <ReviewsPage reviews={reviews} onReview={review} />}
-        {user?.role === 'admin' && page === 'admin' && <AdminPage catalog={catalog} token={token} reload={loadSession} act={act} />}
+        {user?.role === 'admin' && page === 'admin' && <AdminPage catalog={catalog} users={adminUsers} currentUserId={user.id} token={token} reload={loadSession} act={act} />}
       </div>
     </main>
   </div>
@@ -205,8 +219,14 @@ function RoadmapPage({ roadmap, evidence, onProgress, onEvidence, busy }) {
 
 function ReviewsPage({ reviews, onReview }) { return <div className="review-list">{!reviews.length ? <div className="empty-state"><div className="empty-flower">✓</div><h3>You’re all caught up.</h3><p>New student submissions will appear here.</p></div> : reviews.map(e=><article className="panel review-card" key={e.id}><div className="eyebrow">PENDING EVIDENCE</div><h3>{e.title}</h3><p>Submitted by <strong>{e.student}</strong></p>{e.note&&<p>{e.note}</p>}<a href={e.url} target="_blank" rel="noreferrer" className="resource-link">↗ Open submitted evidence</a><div className="review-actions"><button className="button button-dark" onClick={()=>onReview(e,'approved')}>Approve ✓</button><button className="button button-outline" onClick={()=>onReview(e,'rejected')}>Request changes ↻</button></div></article>)}</div> }
 
-function AdminPage({ catalog, token, reload, act }) {
-  return <div className="admin-page"><div className="panel"><div className="eyebrow">ROLE AND SKILL CATALOG</div><h3>Starter career paths</h3><p>The catalog supplies the role requirements used in each gap report. These scores are example values for this MVP.</p>{(catalog.adminRoles||[]).map(r=><div className="admin-role" key={r.id}><strong>{r.name}</strong><span>{r.description}</span><small>{r.skills.map(s=>`${s.name} ${s.required_score}`).join(' · ')}</small></div>)}</div><div className="panel admin-create"><div className="eyebrow">ADD A ROLE</div><h3>Grow the catalog.</h3><p>Add role skills as a JSON object, with each required proficiency score from 0 to 100.</p><form onSubmit={e=>{e.preventDefault();const d=new FormData(e.currentTarget);act(async()=>{await request('/admin/roles',token,{method:'POST',body:JSON.stringify({name:d.get('name'),description:d.get('description'),skills:JSON.parse(d.get('skills'))})});await reload() },'Role added.') }}><label>Role name<input name="name" required minLength="2" placeholder="Product Designer" /></label><label>Description<input name="description" required placeholder="What this role does" /></label><label>Skill requirements<input name="skills" required defaultValue={'{"UX Research": 60, "Prototyping": 50}'} /></label><button className="button button-dark">Add role →</button></form></div></div>
+function AdminPage({ catalog, users, currentUserId, token, reload, act }) {
+  return <div className="admin-page">
+    <div className="panel"><div className="eyebrow">USER ACCESS</div><h3>Manage accounts and roles</h3><p>Assign student, mentor, or admin access. Your own role is protected.</p>
+      {users.map(account => <div className="admin-role" key={account.id}><strong>{account.name}</strong><span>{account.email}</span><select aria-label={`Role for ${account.email}`} value={account.role} disabled={account.id === currentUserId} onChange={e => act(async () => { await request(`/admin/users/${account.id}/role`, token, { method: 'PATCH', body: JSON.stringify({ role: e.target.value }) }); await reload() }, 'User role updated.')}><option value="student">Student</option><option value="mentor">Mentor</option><option value="admin">Admin</option></select></div>)}
+    </div>
+    <div className="panel"><div className="eyebrow">ROLE AND SKILL CATALOG</div><h3>Starter career paths</h3><p>The catalog supplies the role requirements used in each gap report. These scores are example values for this MVP.</p>{(catalog.adminRoles || []).map(r => <div className="admin-role" key={r.id}><strong>{r.name}</strong><span>{r.description}</span><small>{r.skills.map(s => `${s.name} ${s.required_score}`).join(', ')}</small></div>)}</div>
+    <div className="panel admin-create"><div className="eyebrow">ADD A ROLE</div><h3>Grow the catalog.</h3><p>Add role skills as a JSON object, with each required proficiency score from 0 to 100.</p><form onSubmit={e => { e.preventDefault(); const d = new FormData(e.currentTarget); act(async () => { await request('/admin/roles', token, { method: 'POST', body: JSON.stringify({ name: d.get('name'), description: d.get('description'), skills: JSON.parse(d.get('skills')) }) }); await reload() }, 'Role added.') }}><label>Role name<input name="name" required minLength="2" placeholder="Product Designer" /></label><label>Description<input name="description" required placeholder="What this role does" /></label><label>Skill requirements<input name="skills" required defaultValue={'{"UX Research": 60, "Prototyping": 50}'} /></label><button className="button button-dark">Add role</button></form></div>
+  </div>
 }
 
 function pageTitle(page, role) { if(role!=='student') return page==='admin'?'Role catalog':'Evidence reviews'; return ({home:'Overview',profile:'My skills',gaps:'Skill gaps',roadmap:'My roadmap',resources:'Learning resources'})[page]||'Overview' }
