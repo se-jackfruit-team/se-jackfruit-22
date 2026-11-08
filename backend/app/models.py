@@ -78,6 +78,12 @@ class StudentExperience(Base):
     performance_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
 
+class GitHubConnection(Base):
+    __tablename__ = "github_connections"
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    username: Mapped[str] = mapped_column(String(39))
+
+
 class RoadmapItem(Base):
     __tablename__ = "roadmap_items"
     __table_args__ = (UniqueConstraint("user_id", "skill_id"),)

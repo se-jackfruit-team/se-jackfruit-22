@@ -31,7 +31,7 @@ function App() {
     setUser(me); setCatalog(data); setLearningResources(resources)
     if (me.role === 'student') {
       const p = await request('/profile', activeToken)
-      setProfile({ weekly_hours: p.weekly_hours, skills: p.skills, courses: p.courses || [], projects: p.projects || [] })
+      setProfile({ weekly_hours: p.weekly_hours, skills: p.skills, courses: p.courses || [], projects: p.projects || [], github_username: p.github_username || '', github_projects: p.github_projects || [] })
       if (me.target_role_id) {
         const [a, r, e] = await Promise.all([request('/analysis', activeToken), request('/roadmap', activeToken), request('/evidence/mine', activeToken)])
         setAnalysis(a); setRoadmap(r); setEvidence(e)
@@ -71,6 +71,22 @@ function App() {
       await loadSession()
       setPage('gaps')
     }, 'Your profile is saved.')
+  }
+
+  async function importGithub(username) {
+    let result
+    await act(async () => {
+      result = await request('/profile/github', token, { method: 'PUT', body: JSON.stringify({ username }) })
+      await loadSession()
+    }, 'GitHub profile imported as skill evidence.')
+    return result
+  }
+
+  async function disconnectGithub() {
+    await act(async () => {
+      await request('/profile/github', token, { method: 'DELETE' })
+      await loadSession()
+    }, 'GitHub disconnected and imported evidence removed.')
   }
 
   async function chooseRole(event) {
@@ -134,7 +150,7 @@ function App() {
     <main className="main"><header className="topbar"><span className="breadcrumb">Workspace <span>/</span> <strong>{pageTitle(page, user?.role)}</strong></span><div className="top-right"><span className="today">A little progress, every day</span><span className="avatar avatar-small">{user?.name?.[0]?.toUpperCase()}</span></div></header>
       <div className="content"><div className="welcome-row"><div><div className="eyebrow">{user?.role === 'student' ? 'YOUR LEARNING JOURNEY' : `${user?.role?.toUpperCase()} WORKSPACE`}</div><h1>{pageHeading(page, user?.name, user?.role)}</h1><p className="subheading">{pageSubtitle(page, user?.role)}</p></div>{message && <div className="toast" role="status">{message}</div>}</div>
         {user?.role === 'student' && page === 'home' && <StudentHome user={user} analysis={analysis} roadmap={roadmap} completion={completion} evidence={evidence} setPage={setPage} />}
-        {user?.role === 'student' && page === 'profile' && <ProfilePage catalog={catalog} profile={profile} setProfile={setProfile} onSubmit={saveProfile} busy={busy} />}
+        {user?.role === 'student' && page === 'profile' && <ProfilePage catalog={catalog} profile={profile} setProfile={setProfile} onSubmit={saveProfile} onGithubImport={importGithub} onGithubDisconnect={disconnectGithub} busy={busy} />}
         {user?.role === 'student' && page === 'gaps' && <GapPage catalog={catalog} analysis={analysis} onChoose={chooseRole} onGenerate={generateRoadmap} busy={busy} />}
         {user?.role === 'student' && page === 'roadmap' && <RoadmapPage roadmap={roadmap} evidence={evidence} onProgress={progress} onEvidence={submitEvidence} busy={busy} />}
         {user?.role === 'student' && page === 'resources' && <LearningResourcesPage resources={learningResources} skills={catalog.skills} />}
@@ -166,13 +182,15 @@ function StudentHome({ user, analysis, roadmap, completion, evidence, setPage })
 
 function StatCard({ label, value, icon, detail, tone }) { return <div className="stat-card"><div className={`stat-icon ${tone}`}>{icon}</div><div className="stat-label">{label}</div><div className="stat-value">{value}</div><div className="stat-detail">{detail}</div></div> }
 
-function ProfilePage({ catalog, profile, setProfile, onSubmit, busy }) {
+function ProfilePage({ catalog, profile, setProfile, onSubmit, onGithubImport, onGithubDisconnect, busy }) {
+  const [githubUsername, setGithubUsername] = useState(profile.github_username || '')
+  const [githubResult, setGithubResult] = useState(null)
   const current = Object.fromEntries(profile.skills.map(s => [s.skill_id, s.score]))
   function change(id, score) { setProfile(p => ({ ...p, skills: [...p.skills.filter(s => s.skill_id !== id), { skill_id: id, score: Number(score) }].sort((a,b) => a.skill_id-b.skill_id) })) }
   function edit(kind, index, field, value) { setProfile(p => ({ ...p, [kind]: p[kind].map((item,i) => i === index ? { ...item, [field]: field === 'skills' ? value.split(',').map(x => x.trim()).filter(Boolean) : value } : item) })) }
   function add(kind) { setProfile(p => ({ ...p, [kind]: [...p[kind], { title: '', details: '', skills: [], performance_score: null }] })) }
   function section(kind, heading, description, titleLabel) { return <section className="experience-section"><div className="experience-heading"><div><h3>{heading}</h3><p>{description}</p></div><button type="button" className="button button-outline" onClick={() => add(kind)}>+ Add</button></div>{profile[kind].map((item,i) => <div className="experience-row" key={`${kind}-${i}`}><label>{titleLabel}<input value={item.title} onChange={e=>edit(kind,i,'title',e.target.value)} placeholder={titleLabel} /></label><label>What did you learn or build?<textarea value={item.details} onChange={e=>edit(kind,i,'details',e.target.value)} rows="2" placeholder="A short note about your work" /></label><label>Related skills (comma separated)<input value={item.skills.join(', ')} onChange={e=>edit(kind,i,'skills',e.target.value)} placeholder="Python, SQL" /></label><label>Self rating<select value={item.performance_score ?? ''} onChange={e=>edit(kind,i,'performance_score',e.target.value === '' ? null : Number(e.target.value))}><option value="">Not rated</option>{[40,60,75,90,100].map(n=><option key={n} value={n}>{n}/100</option>)}</select></label><button type="button" className="experience-remove" onClick={()=>setProfile(p=>({...p,[kind]:p[kind].filter((_,j)=>j!==i)}))}>Remove</button></div>)}</section> }
-  return <form className="panel form-panel" onSubmit={onSubmit}><div className="form-intro"><div className="step-number">01</div><div><h3>Start with what you know.</h3><p>Rate your skills and add relevant courses and projects to personalize your learning plan.</p></div></div><label className="field-label">TIME YOU CAN SET ASIDE EACH WEEK <span>Helps us pace your plan</span><select value={profile.weekly_hours} onChange={e => setProfile(p => ({ ...p, weekly_hours: Number(e.target.value) }))}>{[1,2,3,5,7,10,15,20,30,40].map(n => <option key={n} value={n}>{n} hours per week</option>)}</select></label><div className="skill-list"><div className="list-head"><span>SKILL</span><span>YOUR PROFICIENCY</span><span>SCORE</span></div>{catalog.skills.map(skill => <div className="skill-row" key={skill.id}><span className="skill-name"><span className="skill-bullet">+</span>{skill.name}</span><input type="range" min="0" max="100" step="5" value={current[skill.id] ?? 0} onChange={e => change(skill.id,e.target.value)} aria-label={`${skill.name} proficiency`} /><select aria-label={`${skill.name} score`} value={current[skill.id] ?? 0} onChange={e => change(skill.id,e.target.value)}>{Array.from({length:21},(_,i)=>i*5).map(n=><option key={n} value={n}>{n}</option>)}</select></div>)}</div>{section('courses','Courses and classes','Include online courses, classes, or workshops you have taken.','Course or class name')}{section('projects','Projects','Include class, personal, or team projects.','Project name')}<div className="form-footer"><span>Stored with your account. If OpenAI is enabled on this server, profile details are sent to it for recommendations.</span><button className="button button-dark" disabled={busy}>Save my profile <span>?</span></button></div></form>
+  return <><section className="panel github-panel"><div><div className="eyebrow">OPTIONAL PROFILE IMPORT</div><h3>Bring in your GitHub projects.</h3><p>Import public repositories and programming languages as project evidence. Pathfinder only reads public GitHub data; no write access or token is requested. You can still add skills and projects manually below.</p></div><form className="github-form" onSubmit={async e=>{e.preventDefault();setGithubResult(null);const result=await onGithubImport(githubUsername);if(result)setGithubResult(result)}}><label className="field-label" htmlFor="github-username">GITHUB USERNAME<input id="github-username" autoComplete="off" value={githubUsername} onChange={e=>setGithubUsername(e.target.value)} placeholder="your-username" maxLength="39" /></label><button className="button button-dark" disabled={busy || !githubUsername.trim()}>{profile.github_username ? 'Refresh import' : 'Connect and import'}</button>{profile.github_username && <button type="button" className="button button-outline" disabled={busy} onClick={async()=>{await onGithubDisconnect();setGithubUsername('');setGithubResult(null)}}>Disconnect</button>}</form>{profile.github_username && <p className="github-connected">Connected to <strong>@{profile.github_username}</strong>. You can refresh with another username at any time.</p>}{githubResult && <p className="github-connected">Imported {githubResult.repositories_imported} repositories. Languages found: {githubResult.languages.join(', ') || 'none reported'}.</p>}{profile.github_projects?.length > 0 && <div className="github-projects"><strong>Imported projects and languages</strong><ul>{profile.github_projects.map(project=><li key={project.id}><a href={project.url} target="_blank" rel="noreferrer">{project.title}</a>{project.skills.length > 0 && <small>{project.skills.join(', ')}</small>}</li>)}</ul></div>}</section><form className="panel form-panel" onSubmit={onSubmit}><div className="form-intro"><div className="step-number">01</div><div><h3>Start with what you know.</h3><p>Rate your skills and add relevant courses and projects to personalize your learning plan.</p></div></div><label className="field-label">TIME YOU CAN SET ASIDE EACH WEEK <span>Helps us pace your plan</span><select value={profile.weekly_hours} onChange={e => setProfile(p => ({ ...p, weekly_hours: Number(e.target.value) }))}>{[1,2,3,5,7,10,15,20,30,40].map(n => <option key={n} value={n}>{n} hours per week</option>)}</select></label><div className="skill-list"><div className="list-head"><span>SKILL</span><span>YOUR PROFICIENCY</span><span>SCORE</span></div>{catalog.skills.map(skill => <div className="skill-row" key={skill.id}><span className="skill-name"><span className="skill-bullet">+</span>{skill.name}</span><input type="range" min="0" max="100" step="5" value={current[skill.id] ?? 0} onChange={e => change(skill.id,e.target.value)} aria-label={`${skill.name} proficiency`} /><select aria-label={`${skill.name} score`} value={current[skill.id] ?? 0} onChange={e => change(skill.id,e.target.value)}>{Array.from({length:21},(_,i)=>i*5).map(n=><option key={n} value={n}>{n}</option>)}</select></div>)}</div>{section('courses','Courses and classes','Include online courses, classes, or workshops you have taken.','Course or class name')}{section('projects','Projects','Include class, personal, or team projects.','Project name')}<div className="form-footer"><span>Stored with your account. If OpenAI is enabled on this server, profile details are sent to it for recommendations.</span><button className="button button-dark" disabled={busy}>Save my profile <span>?</span></button></div></form></>
 }
 
 function GapPage({ catalog, analysis, onChoose, onGenerate, busy }) {
