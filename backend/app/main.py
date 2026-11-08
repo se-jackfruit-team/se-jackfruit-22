@@ -326,15 +326,16 @@ def analysis(db: Session = Depends(get_db), user: User = Depends(require_role("s
     return {"role": {"id": role.id, "name": role.name, "description": role.description}, "match_score": match, "profile_summary": {"courses": sum(e.kind == "course" for e in experiences), "projects": sum(e.kind == "project" for e in experiences)}, "gaps": report}
 
 
-def roadmap_json(item: RoadmapItem):
+def roadmap_json(item: RoadmapItem, db: Session | None = None):
     certification, certification_url = certification_for(item.skill.name)
     engine = item.reason.split(":", 1)[0] if ":" in item.reason else "Adaptive recommender"
-    return {"id": item.id, "skill": item.skill.name, "skill_id": item.skill_id, "title": item.title, "resource_url": item.resource_url, "project": item.project, "reason": item.reason.split(": ", 1)[-1], "status": item.status, "order": item.order, "certification": certification, "certification_url": certification_url, "recommendation_engine": engine}
+    resource = db.scalar(select(LearningResource).where(LearningResource.skill_id == item.skill_id, LearningResource.url == item.resource_url).order_by(LearningResource.id)) if db else None
+    return {"id": item.id, "skill": item.skill.name, "skill_id": item.skill_id, "title": item.title, "resource_url": item.resource_url, "resource_title": resource.title if resource else None, "resource_description": resource.description if resource else None, "resource_type": resource.resource_type if resource else None, "resource_difficulty": resource.difficulty if resource else None, "project": item.project, "reason": item.reason.split(": ", 1)[-1], "status": item.status, "order": item.order, "certification": certification, "certification_url": certification_url, "recommendation_engine": engine}
 
 
 @app.get("/api/roadmap")
 def get_roadmap(db: Session = Depends(get_db), user: User = Depends(require_role("student"))):
-    return [roadmap_json(x) for x in db.scalars(select(RoadmapItem).where(RoadmapItem.user_id == user.id).order_by(RoadmapItem.order)).all()]
+    return [roadmap_json(x, db) for x in db.scalars(select(RoadmapItem).where(RoadmapItem.user_id == user.id).order_by(RoadmapItem.order)).all()]
 
 
 @app.post("/api/roadmap/generate")
@@ -349,7 +350,6 @@ def resequence_roadmap(db: Session, user: User):
     if not user.target_role_id:
         return
     analysis_result = analysis(db, user)
-    current = {x.skill_id: x.score for x in db.scalars(select(UserSkill).where(UserSkill.user_id == user.id)).all()}
     existing = {x.skill_id: x for x in db.scalars(select(RoadmapItem).where(RoadmapItem.user_id == user.id)).all()}
     ai_steps, engine = ai_personalize(db, user, analysis_result)
     for index, gap in enumerate(analysis_result["gaps"]):
@@ -360,18 +360,21 @@ def resequence_roadmap(db: Session, user: User):
             continue
         entry = existing.get(skill.id)
         custom = ai_steps.get(skill.id, {})
-        reason = personalized_reason(gap, current.get(skill.id, 0))
+        reason = personalized_reason(gap, gap["current"])
         if custom.get("reason"):
             reason = custom["reason"]
         reason = f"{engine}: {reason}"
+        resource = learning_resource_for(db, skill, gap)
+        resource_url = resource.url if resource else resource_for(skill.name)
         if not entry:
-            entry = RoadmapItem(user_id=user.id, role_id=user.target_role_id, skill_id=skill.id, title=custom.get("title") or f"Build your {skill.name} foundation", resource_url=resource_for(skill.name), project=custom.get("project") or project_for(skill.name), reason=reason, order=index+1)
+            entry = RoadmapItem(user_id=user.id, role_id=user.target_role_id, skill_id=skill.id, title=custom.get("title") or f"Build your {skill.name} foundation", resource_url=resource_url, project=custom.get("project") or project_for(skill.name), reason=reason, order=index+1)
             db.add(entry)
         else:
             if entry.status != "completed":
                 entry.order = index+1
                 entry.role_id = user.target_role_id
                 entry.title = custom.get("title") or entry.title
+                entry.resource_url = resource_url
                 entry.project = custom.get("project") or entry.project
                 entry.reason = reason
     db.commit()
@@ -383,6 +386,23 @@ def update_skill_score(db: Session, user_id: int, skill_id: int, increase: int):
         skill_score.score = min(100, skill_score.score + increase)
     else:
         db.add(UserSkill(user_id=user_id, skill_id=skill_id, score=increase))
+
+
+def learning_resource_for(db: Session, skill: Skill, gap: dict):
+    """Choose the closest catalog level for this student's demonstrated proficiency."""
+    candidates = db.scalars(select(LearningResource).where(LearningResource.skill_id == skill.id)).all()
+    if not candidates:
+        return None
+    current, remaining_gap = gap["current"], gap["gap"]
+    if current < 35 or remaining_gap >= 40:
+        target = "Beginner"
+    elif current < 70 or remaining_gap >= 20:
+        target = "Intermediate"
+    else:
+        target = "Advanced"
+    levels = {"Beginner": 0, "Intermediate": 1, "Advanced": 2}
+    type_priority = {"Tutorial": 0, "Course": 1, "Video": 2, "Certification": 3}
+    return min(candidates, key=lambda item: (abs(levels.get(item.difficulty, 1) - levels[target]), type_priority.get(item.resource_type, 4), item.title.casefold()))
 
 
 def resource_for(skill: str):
@@ -473,7 +493,7 @@ def update_progress(item_id: int, data: StatusIn, db: Session = Depends(get_db),
     db.commit()
     resequence_roadmap(db, user)
     db.refresh(item)
-    result = roadmap_json(item)
+    result = roadmap_json(item, db)
     result["updated_skill_score"] = db.scalar(select(UserSkill.score).where(UserSkill.user_id == user.id, UserSkill.skill_id == item.skill_id))
     return result
 
