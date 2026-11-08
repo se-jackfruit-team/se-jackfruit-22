@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from app.database import Base, SessionLocal, engine
 from app.main import app
-from app.models import User, UserSkill
+from app.models import LearningResource, Skill, User, UserSkill
 
 Base.metadata.drop_all(bind=engine)
 Base.metadata.create_all(bind=engine)
@@ -451,6 +451,63 @@ def test_profile_update_recalculates_existing_roadmap():
     refreshed_sql = next(item for item in refreshed if item["skill"] == "SQL")
     assert refreshed_sql["reason"].startswith("Your SQL score is 60/100")
     assert refreshed_sql["id"] == sql["id"]
+
+
+def test_roadmap_uses_skill_catalog_resources_and_gap_priority():
+    headers, _ = setup_issue9_student("issue6-catalog-roadmap@example.com")
+    report = client.get("/api/analysis", headers=headers).json()
+    roadmap = client.post("/api/roadmap/generate", headers=headers).json()
+    expected_skills = [gap["skill_id"] for gap in report["gaps"] if gap["gap"] > 0]
+    assert [item["skill_id"] for item in roadmap] == expected_skills
+    with SessionLocal() as db:
+        for item in roadmap:
+            resource = db.scalar(select(LearningResource).where(LearningResource.skill_id == item["skill_id"], LearningResource.url == item["resource_url"]))
+            assert resource is not None
+            assert item["resource_title"] == resource.title
+            assert item["resource_difficulty"] == resource.difficulty
+    assert all(item["project"] and item["reason"] for item in roadmap)
+
+
+def test_roadmap_matches_catalog_difficulty_and_preserves_completed_milestone():
+    headers = {"Authorization": f"Bearer {register('issue6-difficulty@example.com')}"}
+    catalog = client.get("/api/catalog", headers=headers).json()
+    role = next(role for role in catalog["roles"] if role["name"] == "Full-Stack Developer")
+    javascript = next(skill for skill in catalog["skills"] if skill["name"] == "JavaScript")
+    profile = client.put("/api/profile", headers=headers, json={
+        "weekly_hours": 4,
+        "skills": [{"skill_id": javascript["id"], "score": 20}],
+        "courses": [{"title": "JavaScript Foundations", "skills": ["JavaScript"], "performance_score": 80}],
+        "projects": [{"title": "Interactive Quiz", "skills": ["JavaScript"], "performance_score": 40}],
+    })
+    assert profile.status_code == 200
+    with SessionLocal() as db:
+        skill = db.get(Skill, javascript["id"])
+        db.add_all([
+            LearningResource(title="Intermediate JavaScript Practice", description="Build with language fundamentals.", skill_id=skill.id, url="https://example.com/javascript-intermediate", resource_type="Course", difficulty="Intermediate"),
+            LearningResource(title="Advanced JavaScript Reference", description="Explore advanced language features.", skill_id=skill.id, url="https://example.com/javascript-advanced", resource_type="Tutorial", difficulty="Advanced"),
+        ])
+        db.commit()
+    assert client.put("/api/target", headers=headers, json={"role_id": role["id"]}).status_code == 200
+    roadmap = client.post("/api/roadmap/generate", headers=headers).json()
+    item = next(step for step in roadmap if step["skill_id"] == javascript["id"])
+    assert item["resource_title"] == "Intermediate JavaScript Practice"
+    assert item["resource_difficulty"] == "Intermediate"
+    assert "42/100" in item["reason"]
+    assert "1 related course(s)" in item["reason"]
+    assert "1 related project(s)" in item["reason"]
+    assert "60/100" in item["reason"]
+
+    completed = client.patch(f"/api/roadmap/{item['id']}", headers=headers, json={"status": "completed"}).json()
+    assert completed["status"] == "completed"
+    original_url = completed["resource_url"]
+    with SessionLocal() as db:
+        selected_resource = db.scalar(select(LearningResource).where(LearningResource.url == original_url))
+        selected_resource.url = "https://example.com/replaced-catalog-entry"
+        db.commit()
+    regenerated = client.post("/api/roadmap/generate", headers=headers).json()
+    preserved = next(step for step in regenerated if step["id"] == item["id"])
+    assert preserved["status"] == "completed"
+    assert preserved["resource_url"] == original_url
 
 
 def test_completion_updates_score_once_and_resequences_incomplete_items():
