@@ -113,6 +113,8 @@ def save_profile(data: ProfileIn, db: Session = Depends(get_db), user: User = De
         for row in rows:
             db.add(StudentExperience(user_id=user.id, kind=kind, title=row.title.strip(), details=row.details.strip(), skills="|".join(dict.fromkeys(s.strip() for s in row.skills if s.strip())), performance_score=row.performance_score))
     db.commit()
+    if user.target_role_id:
+        resequence_roadmap(db, user)
     return {"saved": True}
 
 
@@ -197,6 +199,13 @@ def get_roadmap(db: Session = Depends(get_db), user: User = Depends(require_role
 def generate_roadmap(db: Session = Depends(get_db), user: User = Depends(require_role("student"))):
     if not user.target_role_id:
         raise HTTPException(400, "Choose a target role first")
+    resequence_roadmap(db, user)
+    return get_roadmap(db, user)
+
+
+def resequence_roadmap(db: Session, user: User):
+    if not user.target_role_id:
+        return
     analysis_result = analysis(db, user)
     current = {x.skill_id: x.score for x in db.scalars(select(UserSkill).where(UserSkill.user_id == user.id)).all()}
     existing = {x.skill_id: x for x in db.scalars(select(RoadmapItem).where(RoadmapItem.user_id == user.id)).all()}
@@ -219,13 +228,19 @@ def generate_roadmap(db: Session = Depends(get_db), user: User = Depends(require
         else:
             if entry.status != "completed":
                 entry.order = index+1
-            entry.role_id = user.target_role_id
-            if entry.status != "completed":
+                entry.role_id = user.target_role_id
                 entry.title = custom.get("title") or entry.title
                 entry.project = custom.get("project") or entry.project
                 entry.reason = reason
     db.commit()
-    return get_roadmap(db, user)
+
+
+def update_skill_score(db: Session, user_id: int, skill_id: int, increase: int):
+    skill_score = db.scalar(select(UserSkill).where(UserSkill.user_id == user_id, UserSkill.skill_id == skill_id))
+    if skill_score:
+        skill_score.score = min(100, skill_score.score + increase)
+    else:
+        db.add(UserSkill(user_id=user_id, skill_id=skill_id, score=increase))
 
 
 def resource_for(skill: str):
@@ -312,13 +327,10 @@ def update_progress(item_id: int, data: StatusIn, db: Session = Depends(get_db),
     item.status = data.status
     if data.status == "completed" and not was_completed:
         score = data.performance_score if data.performance_score is not None else 70
-        skill_score = db.scalar(select(UserSkill).where(UserSkill.user_id == user.id, UserSkill.skill_id == item.skill_id))
-        if skill_score:
-            growth = max(1, round(10 * score / 100))
-            skill_score.score = min(100, skill_score.score + growth)
-        else:
-            db.add(UserSkill(user_id=user.id, skill_id=item.skill_id, score=max(1, round(10 * score / 100))))
+        update_skill_score(db, user.id, item.skill_id, max(1, round(10 * score / 100)))
     db.commit()
+    resequence_roadmap(db, user)
+    db.refresh(item)
     result = roadmap_json(item)
     result["updated_skill_score"] = db.scalar(select(UserSkill.score).where(UserSkill.user_id == user.id, UserSkill.skill_id == item.skill_id))
     return result
@@ -358,19 +370,18 @@ def review(evidence_id: int, data: ReviewIn, db: Session = Depends(get_db), user
     evidence = db.get(Evidence, evidence_id)
     if not evidence:
         raise HTTPException(404, "Evidence not found")
+    previous_status = evidence.status
     evidence.status, evidence.reviewer_note = data.status, data.reviewer_note
     if data.status == "approved":
         was_completed = evidence.item.status == "completed"
         evidence.item.status = "completed"
-        if not was_completed:
-            skill_score = db.scalar(select(UserSkill).where(UserSkill.user_id == evidence.user_id, UserSkill.skill_id == evidence.item.skill_id))
-            if skill_score:
-                skill_score.score = min(100, skill_score.score + 8)
-            else:
-                db.add(UserSkill(user_id=evidence.user_id, skill_id=evidence.item.skill_id, score=8))
+        if not was_completed and previous_status != "approved":
+            update_skill_score(db, evidence.user_id, evidence.item.skill_id, 8)
     elif evidence.item.status == "in_progress":
         evidence.item.status = "not_started"
     db.commit()
+    if data.status == "approved":
+        resequence_roadmap(db, evidence.user)
     return evidence_json(evidence)
 
 

@@ -3,9 +3,10 @@ os.environ["DATABASE_URL"] = "sqlite:///./test_upskill.db"
 os.environ["SECRET_KEY"] = "test-secret-that-is-long-and-only-used-for-tests"
 
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 from app.database import Base, SessionLocal, engine
 from app.main import app
-from app.models import User
+from app.models import User, UserSkill
 
 Base.metadata.drop_all(bind=engine)
 Base.metadata.create_all(bind=engine)
@@ -279,3 +280,82 @@ def test_proficiency_score_handles_unknown_tags_and_no_evidence():
     )
     assert empty["current"] == 0
     assert 0 <= empty["current"] <= 100
+
+
+def setup_issue9_student(email):
+    token = register(email)
+    headers = {"Authorization": f"Bearer {token}"}
+    catalog = client.get("/api/catalog", headers=headers).json()
+    role = next(role for role in catalog["roles"] if role["name"] == "Data Analyst")
+    skill_ids = {skill["name"]: skill["id"] for skill in catalog["skills"]}
+    client.put("/api/target", headers=headers, json={"role_id": role["id"]})
+    return headers, skill_ids
+
+
+def test_profile_update_recalculates_existing_roadmap():
+    headers, skill_ids = setup_issue9_student("issue9-profile-recalc@example.com")
+    roadmap = client.post("/api/roadmap/generate", headers=headers).json()
+    sql = next(item for item in roadmap if item["skill"] == "SQL")
+    updated = client.put("/api/profile", headers=headers, json={
+        "weekly_hours": 5,
+        "skills": [{"skill_id": skill_ids["SQL"], "score": 60}],
+    })
+    assert updated.status_code == 200
+    report = client.get("/api/analysis", headers=headers).json()
+    assert next(gap for gap in report["gaps"] if gap["skill"] == "SQL")["current"] == 60
+    refreshed = client.get("/api/roadmap", headers=headers).json()
+    refreshed_sql = next(item for item in refreshed if item["skill"] == "SQL")
+    assert refreshed_sql["reason"].startswith("Your SQL score is 60/100")
+    assert refreshed_sql["id"] == sql["id"]
+
+
+def test_completion_updates_score_once_and_resequences_incomplete_items():
+    headers, _ = setup_issue9_student("issue9-completion-score@example.com")
+    roadmap = client.post("/api/roadmap/generate", headers=headers).json()
+    completed = roadmap[0]
+    before = client.get("/api/analysis", headers=headers).json()
+    result = client.patch(f"/api/roadmap/{completed['id']}", headers=headers, json={"status": "completed", "performance_score": 90})
+    assert result.status_code == 200
+    score = result.json()["updated_skill_score"]
+    assert score == 9
+    after = client.get("/api/analysis", headers=headers).json()
+    assert next(gap for gap in after["gaps"] if gap["skill_id"] == completed["skill_id"])["current"] > next(gap for gap in before["gaps"] if gap["skill_id"] == completed["skill_id"])["current"]
+    repeated = client.patch(f"/api/roadmap/{completed['id']}", headers=headers, json={"status": "completed", "performance_score": 90})
+    assert repeated.json()["updated_skill_score"] == score
+    refreshed = client.get("/api/roadmap", headers=headers).json()
+    assert next(item for item in refreshed if item["id"] == completed["id"])["status"] == "completed"
+    pending_items = [item for item in refreshed if item["status"] != "completed"]
+    ranked_ids = [gap["skill_id"] for gap in after["gaps"] if gap["gap"] > 0 and any(item["skill_id"] == gap["skill_id"] for item in pending_items)]
+    assert [item["skill_id"] for item in pending_items] == ranked_ids
+
+
+def test_only_approved_evidence_updates_score_and_approval_is_idempotent():
+    headers, _ = setup_issue9_student("issue9-evidence-score@example.com")
+    item = client.post("/api/roadmap/generate", headers=headers).json()[0]
+    evidence = client.post("/api/evidence", headers=headers, json={"item_id": item["id"], "url": "https://example.com/proof"}).json()
+    with SessionLocal() as db:
+        student = db.scalar(select(User).where(User.email == "issue9-evidence-score@example.com"))
+        assert db.scalar(select(UserSkill.score).where(UserSkill.user_id == student.id, UserSkill.skill_id == item["skill_id"])) is None
+        mentor = User(name="Issue9 Mentor", email="issue9-mentor@example.com", role="mentor", password_hash="unused")
+        db.add(mentor)
+        db.commit()
+        db.refresh(mentor)
+        from app.auth import issue_token
+        mentor_headers = {"Authorization": f"Bearer {issue_token(mentor)}"}
+    assert client.patch(f"/api/mentor/reviews/{evidence['id']}", headers=mentor_headers, json={"status": "rejected"}).status_code == 200
+    with SessionLocal() as db:
+        student = db.scalar(select(User).where(User.email == "issue9-evidence-score@example.com"))
+        assert db.scalar(select(UserSkill.score).where(UserSkill.user_id == student.id, UserSkill.skill_id == item["skill_id"])) is None
+    approved = client.patch(f"/api/mentor/reviews/{evidence['id']}", headers=mentor_headers, json={"status": "approved"})
+    assert approved.status_code == 200 and approved.json()["status"] == "approved"
+    with SessionLocal() as db:
+        student = db.scalar(select(User).where(User.email == "issue9-evidence-score@example.com"))
+        stored_score = db.scalar(select(UserSkill.score).where(UserSkill.user_id == student.id, UserSkill.skill_id == item["skill_id"]))
+        assert stored_score == 8
+    client.patch(f"/api/mentor/reviews/{evidence['id']}", headers=mentor_headers, json={"status": "approved"})
+    with SessionLocal() as db:
+        student = db.scalar(select(User).where(User.email == "issue9-evidence-score@example.com"))
+        assert db.scalar(select(UserSkill.score).where(UserSkill.user_id == student.id, UserSkill.skill_id == item["skill_id"])) == stored_score
+    refreshed = client.get("/api/roadmap", headers=headers).json()
+    completed_item = next(roadmap_item for roadmap_item in refreshed if roadmap_item["id"] == item["id"])
+    assert completed_item["status"] == "completed"
