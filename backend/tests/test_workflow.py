@@ -449,7 +449,9 @@ def test_profile_update_recalculates_existing_roadmap():
     assert next(gap for gap in report["gaps"] if gap["skill"] == "SQL")["current"] == 60
     refreshed = client.get("/api/roadmap", headers=headers).json()
     refreshed_sql = next(item for item in refreshed if item["skill"] == "SQL")
-    assert refreshed_sql["reason"].startswith("Your SQL score is 60/100")
+    assert refreshed_sql["reason"].startswith("Your SQL proficiency is 60/100")
+    assert "Data Analyst" in refreshed_sql["reason"]
+    assert refreshed_sql["resource_title"] in refreshed_sql["reason"]
     assert refreshed_sql["id"] == sql["id"]
 
 
@@ -493,9 +495,13 @@ def test_roadmap_matches_catalog_difficulty_and_preserves_completed_milestone():
     assert item["resource_title"] == "Intermediate JavaScript Practice"
     assert item["resource_difficulty"] == "Intermediate"
     assert "42/100" in item["reason"]
+    assert "gap of 18 points" in item["reason"]
+    assert "Full-Stack Developer" in item["reason"]
+    assert "Intermediate JavaScript Practice (intermediate course) was selected" in item["reason"]
     assert "1 related course(s)" in item["reason"]
     assert "1 related project(s)" in item["reason"]
     assert "60/100" in item["reason"]
+    assert "interactive quiz" in item["reason"]
 
     completed = client.patch(f"/api/roadmap/{item['id']}", headers=headers, json={"status": "completed"}).json()
     assert completed["status"] == "completed"

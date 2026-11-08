@@ -360,14 +360,15 @@ def resequence_roadmap(db: Session, user: User):
             continue
         entry = existing.get(skill.id)
         custom = ai_steps.get(skill.id, {})
-        reason = personalized_reason(gap, gap["current"])
-        if custom.get("reason"):
-            reason = custom["reason"]
-        reason = f"{engine}: {reason}"
         resource = learning_resource_for(db, skill, gap)
         resource_url = resource.url if resource else resource_for(skill.name)
+        project = custom.get("project") or project_for(skill.name)
+        reason = personalized_reason(gap, analysis_result["role"]["name"], resource, project)
+        if custom.get("reason"):
+            reason = f"{reason} Additional coaching: {custom['reason']}"
+        reason = f"{engine}: {reason}"
         if not entry:
-            entry = RoadmapItem(user_id=user.id, role_id=user.target_role_id, skill_id=skill.id, title=custom.get("title") or f"Build your {skill.name} foundation", resource_url=resource_url, project=custom.get("project") or project_for(skill.name), reason=reason, order=index+1)
+            entry = RoadmapItem(user_id=user.id, role_id=user.target_role_id, skill_id=skill.id, title=custom.get("title") or f"Build your {skill.name} foundation", resource_url=resource_url, project=project, reason=reason, order=index+1)
             db.add(entry)
         else:
             if entry.status != "completed":
@@ -375,7 +376,7 @@ def resequence_roadmap(db: Session, user: User):
                 entry.role_id = user.target_role_id
                 entry.title = custom.get("title") or entry.title
                 entry.resource_url = resource_url
-                entry.project = custom.get("project") or entry.project
+                entry.project = project
                 entry.reason = reason
     db.commit()
 
@@ -426,17 +427,27 @@ def certification_for(skill: str):
     return certifications.get(skill, ("Build a portfolio certificate project", "https://github.com/"))
 
 
-def personalized_reason(gap, current):
-    context = []
-    if gap["course_count"]:
-        context.append(f"your profile lists {gap['course_count']} related course(s)")
-    if gap["project_count"]:
-        context.append(f"{gap['project_count']} related project(s)")
-    if gap["performance"] is not None:
-        context.append(f"your related work is rated {gap['performance']}/100")
-    evidence = "; ".join(context) if context else "you have not listed related course or project experience yet"
-    next_step = "Your recent performance suggests revisiting the foundations first." if gap["performance"] is not None and gap["performance"] < 60 else "A hands-on project will help turn study into evidence."
-    return f"Your {gap['skill']} score is {current}/100 and this role asks for {gap['required']}/100. Profile context: {evidence}. {next_step} Recommendations are prioritized by skill gap, experience coverage, and performance."
+def personalized_reason(gap, role_name, resource, project):
+    skill = gap["skill"]
+    resource_name = resource.title if resource else f"the recommended {skill} resource"
+    resource_level = f" ({resource.difficulty.lower()} {resource.resource_type.lower()})" if resource else ""
+    resource_description = resource.description.strip() if resource and resource.description.strip() else f"It gives you focused practice in {skill}."
+    explanation = (
+        f"Your {skill} proficiency is {gap['current']}/100, compared with {gap['required']}/100 required for {role_name}, "
+        f"leaving a gap of {gap['gap']} points. {resource_name}{resource_level} was selected to address that {skill} gap. "
+        f"{resource_description} Applying it builds the {skill} knowledge needed for your {role_name} goal. "
+        f"Your profile lists {gap['course_count']} related course(s) and {gap['project_count']} related project(s)."
+    )
+    performance = gap["performance"]
+    if performance is None:
+        explanation += " There is no rated related work yet, so this recommendation starts from your available proficiency and experience data."
+    elif performance < 60:
+        explanation += f" Your related work is rated {performance}/100, so this resource starts with foundations before you advance."
+    elif performance < 80:
+        explanation += f" Your related work is rated {performance}/100; guided practice can help close the remaining gap."
+    else:
+        explanation += f" Your related work is rated {performance}/100, so this step builds on that progress toward the role requirement."
+    return f"{explanation} Pair the resource with this project: {project}"
 
 
 def ai_personalize(db, user, analysis_result):
