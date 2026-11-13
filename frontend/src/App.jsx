@@ -3,9 +3,18 @@ import { useEffect, useState } from 'react'
 const API = import.meta.env.VITE_API_URL || '/api'
 
 async function request(path, token, options = {}) {
+  const headers = {
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...options.headers,
+  }
+  if (options.body instanceof FormData) {
+    delete headers['Content-Type']
+  } else {
+    headers['Content-Type'] ||= 'application/json'
+  }
   const response = await fetch(`${API}${path}`, {
     ...options,
-    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}), ...options.headers },
+    headers,
   })
   if (response.status === 401 && token) window.dispatchEvent(new Event('auth:expired'))
   const data = await response.json().catch(() => ({}))
@@ -184,9 +193,44 @@ function App() {
   async function submitEvidence(event, item) {
     event.preventDefault(); const data = new FormData(event.currentTarget)
     await act(async () => {
-      await request('/evidence', token, { method: 'POST', body: JSON.stringify({ item_id: item.id, url: data.get('url'), note: data.get('note') }) })
+      const url = String(data.get('url') || '').trim()
+      const file = data.get('file')
+      if (file instanceof File && file.size > 0) {
+        if (file.size > 10 * 1024 * 1024) throw new Error('Evidence files must be 10 MB or smaller.')
+        const body = new FormData()
+        body.append('item_id', String(item.id))
+        body.append('note', String(data.get('note') || ''))
+        if (url) body.append('url', url)
+        body.append('file', file)
+        await request('/evidence/upload', token, { method: 'POST', body })
+      } else if (url) {
+        await request('/evidence', token, { method: 'POST', body: JSON.stringify({ item_id: item.id, url, note: data.get('note') }) })
+      } else {
+        throw new Error('Add a project URL or choose a file to submit.')
+      }
       await loadSession(); setPage('roadmap')
     }, 'Evidence submitted for mentor review.')
+  }
+
+  async function downloadEvidence(evidence) {
+    await act(async () => {
+      const response = await fetch(`${API}${evidence.file_url}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      if (response.status === 401) window.dispatchEvent(new Event('auth:expired'))
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}))
+        throw new Error(data.detail || 'Could not download this evidence file.')
+      }
+      const downloadUrl = URL.createObjectURL(await response.blob())
+      const link = document.createElement('a')
+      link.href = downloadUrl
+      link.download = evidence.original_filename || 'completion-evidence'
+      document.body.appendChild(link)
+      link.click()
+      link.remove()
+      window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000)
+    }, 'Evidence download started.')
   }
 
   async function review(item, status, reviewerNote = '') {
@@ -231,10 +275,10 @@ function App() {
         {user?.role === 'student' && page === 'home' && <StudentHome user={user} analysis={analysis} roadmap={roadmap} completion={completion} evidence={evidence} setPage={setPage} />}
         {user?.role === 'student' && page === 'profile' && <ProfilePage catalog={catalog} profile={profile} setProfile={setProfile} onSubmit={saveProfile} onGithubImport={importGithub} onGithubDisconnect={disconnectGithub} busy={busy} />}
         {user?.role === 'student' && page === 'gaps' && <GapPage catalog={catalog} analysis={analysis} onChoose={chooseRole} onGenerate={generateRoadmap} busy={busy} />}
-        {user?.role === 'student' && page === 'roadmap' && <><RoadmapPage roadmap={roadmap} evidence={evidence} onProgress={progress} onEvidence={submitEvidence} busy={busy} /><DeadlinePlanner roadmap={roadmap} onSave={saveDeadline} busy={busy} /></>}
+        {user?.role === 'student' && page === 'roadmap' && <><RoadmapPage roadmap={roadmap} evidence={evidence} onProgress={progress} onEvidence={submitEvidence} onDownload={downloadEvidence} busy={busy} /><DeadlinePlanner roadmap={roadmap} onSave={saveDeadline} busy={busy} /></>}
         {user?.role === 'student' && page === 'alerts' && <AlertsPage alerts={alerts} onRead={markAlertRead} busy={busy} />}
-        {(user?.role === 'mentor' || user?.role === 'admin') && page === 'progress' && <MentorProgressPage students={studentProgress} onReview={review} busy={busy} onRefresh={() => act(() => loadSession(), 'Progress refreshed.')} />}
-        {(user?.role === 'mentor' || user?.role === 'admin') && page === 'reviews' && <ReviewsPage reviews={reviews} onReview={review} busy={busy} />}
+        {(user?.role === 'mentor' || user?.role === 'admin') && page === 'progress' && <MentorProgressPage students={studentProgress} onReview={review} onDownload={downloadEvidence} busy={busy} onRefresh={() => act(() => loadSession(), 'Progress refreshed.')} />}
+        {(user?.role === 'mentor' || user?.role === 'admin') && page === 'reviews' && <ReviewsPage reviews={reviews} onReview={review} onDownload={downloadEvidence} busy={busy} />}
         {user?.role === 'student' && page === 'resources' && <LearningResourcesPage resources={learningResources} skills={catalog.skills} />}
         {user?.role === 'admin' && page === 'admin' && <AdminPage catalog={catalog} users={adminUsers} currentUserId={user.id} token={token} reload={loadSession} act={act} />}
       </div>
@@ -278,10 +322,10 @@ function GapPage({ catalog, analysis, onChoose, onGenerate, busy }) {
   return <><div className="panel role-panel"><div className="role-icon">✳</div><div className="role-pick"><label className="field-label" htmlFor="role-select">A ROLE YOU’RE CURIOUS ABOUT</label><select id="role-select" value={analysis?.role.id || ''} onChange={onChoose}><option value="">Choose a career role…</option>{catalog.roles.map(r => <option value={r.id} key={r.id}>{r.name}</option>)}</select><p>Pick a direction. You can change it whenever your interests do.</p></div>{analysis && <div className="match-bubble"><strong>{analysis.match_score}%</strong><span>current match</span></div>}</div>{analysis ? <><div className="section-heading gap-heading"><div><div className="eyebrow">YOUR SKILL GAP REPORT</div><h2>Room to grow is room to go.</h2><p className="personalization-note">Personalized using {analysis.profile_summary?.courses || 0} courses, {analysis.profile_summary?.projects || 0} projects, skill gaps, and your progress ratings.</p></div><button className="button button-dark" onClick={onGenerate} disabled={busy}>Build my roadmap <span>→</span></button></div><div className="panel gaps-panel"><div className="gap-columns"><span>SKILL</span><span>YOUR LEVEL</span><span>ROLE NEEDS</span><span>GAP</span></div>{analysis.gaps.map((x, i) => <div className="gap-row" key={x.skill_id}><span className="gap-skill"><b>{String(i + 1).padStart(2, '0')}</b>{x.skill}<small>{x.course_count} courses | {x.project_count} projects</small></span><div className="level-cell"><i style={{ width: `${x.current}%` }}></i><span>{x.current}</span></div><div className="level-cell required"><i style={{ width: `${x.required}%` }}></i><span>{x.required}</span></div><span className={`gap-tag ${x.gap === 0 ? 'no-gap' : ''}`}>{x.gap ? `+${x.gap}` : 'On track'}</span></div>)}</div><p className="explain-note"><span>✳</span> Match score = your capped scores divided by the role’s total required scores. Priority combines skill gaps, relevant project experience, and performance ratings.</p></> : <div className="empty-state"><div className="empty-flower">✳</div><h3>Every path begins with a choice.</h3><p>Choose a role above to compare your current skills with what that role needs.</p></div>}</>
 }
 
-function RoadmapPage({ roadmap, evidence, onProgress, onEvidence, busy }) {
+function RoadmapPage({ roadmap, evidence, onProgress, onEvidence, onDownload, busy }) {
   const [performance, setPerformance] = useState({})
   const done = roadmap.filter(x=>x.status==='completed').length
-  return <><div className="roadmap-summary"><div><span className="eyebrow">YOUR PERSONAL LEARNING PLAN</span><h2>One milestone at a time.</h2><p>Prioritized for your skill gaps and profile. Rate completed steps to update your skill estimates and recommendations.</p><p className="personalization-note">Recommendation engine: {roadmap[0]?.recommendation_engine || 'Adaptive profile recommender'}.</p></div><div className="progress-ring" style={{'--progress':`${roadmap.length ? done/roadmap.length*100 : 0}%`}}><div><strong>{roadmap.length?Math.round(done/roadmap.length*100):0}%</strong><span>complete</span></div></div></div>{!roadmap.length ? <div className="empty-state"><div className="empty-flower">*</div><h3>Your next step is just around the corner.</h3><p>Choose a career role in Skill gaps, then build your personalised roadmap.</p></div> : <div className="roadmap-list">{roadmap.map((item,i)=><article className={`roadmap-card ${item.status==='completed'?'is-completed':''}`} key={item.id}><div className="roadmap-step"><span className="timeline-dot">{item.status==='completed'?'?':String(i+1).padStart(2,'0')}</span>{i<roadmap.length-1&&<span className="timeline-line"></span>}</div><div className="roadmap-body"><div className="roadmap-card-top"><div><span className="eyebrow">MILESTONE {String(i+1).padStart(2,'0')} {item.skill.toUpperCase()}</span><h3>{item.title}</h3></div><span className={`progress-tag ${item.status}`}>{item.status.replace('_',' ')}</span></div><div className="why-box"><span>*</span><p><strong>Why this resource</strong>{item.reason}</p></div><a className="resource-link" href={item.resource_url} target="_blank" rel="noreferrer"><span className="resource-icon">R</span><span>{item.resource_title || 'LEARNING RESOURCE'}<small>{item.resource_type ? item.resource_type + ' · ' + item.resource_difficulty : new URL(item.resource_url).hostname}</small></span><span className="external-arrow">&gt;</span></a><div className="project-box"><span className="project-icon">P</span><p><strong>Try it yourself</strong>{item.project}</p></div><a className="resource-link certification-link" href={item.certification_url} target="_blank" rel="noreferrer"><span className="resource-icon">C</span><span>OPTIONAL CERTIFICATION<small>{item.certification}</small></span><span className="external-arrow">&gt;</span></a><form className="evidence-form" onSubmit={e=>onEvidence(e,item)}><input name="url" type="url" placeholder="https:// link to your project or certificate" required aria-label="Evidence link"/><input name="note" placeholder="Add a note (optional)" aria-label="Evidence note"/><button className="button button-outline" disabled={busy}>Send for review</button></form>{evidence.filter(e=>e.item_id===item.id).map(e=><div className={`evidence-status ${e.status}`} key={e.id}>Evidence {e.status}{e.reviewer_note?` ? ${e.reviewer_note}`:''}</div>)}<div className="card-actions"><label htmlFor={`progress-${item.id}`}>UPDATE PROGRESS</label><select id={`progress-${item.id}`} value={item.status} onChange={e=>onProgress(item,e.target.value,Number(performance[item.id] ?? 75))} disabled={busy}><option value="not_started">Not started</option><option value="in_progress">In progress</option><option value="completed">Completed</option></select><label htmlFor={`performance-${item.id}`}>HOW DID IT GO</label><select id={`performance-${item.id}`} value={performance[item.id] ?? 75} onChange={e=>setPerformance(p=>({...p,[item.id]:Number(e.target.value)}))} disabled={item.status==='completed'}><option value="40">Need more practice</option><option value="60">Getting there</option><option value="75">Comfortable</option><option value="90">Went well</option><option value="100">Could teach it</option></select></div></div></article>)}</div>}</>
+  return <><div className="roadmap-summary"><div><span className="eyebrow">YOUR PERSONAL LEARNING PLAN</span><h2>One milestone at a time.</h2><p>Prioritized for your skill gaps and profile. Rate completed steps to update your skill estimates and recommendations.</p><p className="personalization-note">Recommendation engine: {roadmap[0]?.recommendation_engine || 'Adaptive profile recommender'}.</p></div><div className="progress-ring" style={{'--progress':`${roadmap.length ? done/roadmap.length*100 : 0}%`}}><div><strong>{roadmap.length?Math.round(done/roadmap.length*100):0}%</strong><span>complete</span></div></div></div>{!roadmap.length ? <div className="empty-state"><div className="empty-flower">*</div><h3>Your next step is just around the corner.</h3><p>Choose a career role in Skill gaps, then build your personalised roadmap.</p></div> : <div className="roadmap-list">{roadmap.map((item,i)=><article className={`roadmap-card ${item.status==='completed'?'is-completed':''}`} key={item.id}><div className="roadmap-step"><span className="timeline-dot">{item.status==='completed'?'?':String(i+1).padStart(2,'0')}</span>{i<roadmap.length-1&&<span className="timeline-line"></span>}</div><div className="roadmap-body"><div className="roadmap-card-top"><div><span className="eyebrow">MILESTONE {String(i+1).padStart(2,'0')} {item.skill.toUpperCase()}</span><h3>{item.title}</h3></div><span className={`progress-tag ${item.status}`}>{item.status.replace('_',' ')}</span></div><div className="why-box"><span>*</span><p><strong>Why this resource</strong>{item.reason}</p></div><a className="resource-link" href={item.resource_url} target="_blank" rel="noreferrer"><span className="resource-icon">R</span><span>{item.resource_title || 'LEARNING RESOURCE'}<small>{item.resource_type ? item.resource_type + ' · ' + item.resource_difficulty : new URL(item.resource_url).hostname}</small></span><span className="external-arrow">&gt;</span></a><div className="project-box"><span className="project-icon">P</span><p><strong>Try it yourself</strong>{item.project}</p></div><a className="resource-link certification-link" href={item.certification_url} target="_blank" rel="noreferrer"><span className="resource-icon">C</span><span>OPTIONAL CERTIFICATION<small>{item.certification}</small></span><span className="external-arrow">&gt;</span></a><form className="evidence-form" onSubmit={e=>onEvidence(e,item)}><input name="url" type="url" placeholder="https:// link to your project or certificate" aria-label="Evidence link (optional)"/><label className="evidence-file-control">Upload a file (PDF, PNG, or JPEG; 10 MB max)<input name="file" type="file" accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg" aria-label="Upload evidence file (PDF, PNG, or JPEG, maximum 10 MB)"/></label><input name="note" placeholder="Add a note (optional)" aria-label="Evidence note"/><button className="button button-outline" disabled={busy}>Send for review</button></form>{evidence.filter(e=>e.item_id===item.id).map(e=><div className={`evidence-status ${e.status}`} key={e.id}><div>Evidence {e.status}{e.reviewer_note?` - ${e.reviewer_note}`:''}</div><EvidenceLinks evidence={e} onDownload={onDownload} busy={busy}/></div>)}<div className="card-actions"><label htmlFor={`progress-${item.id}`}>UPDATE PROGRESS</label><select id={`progress-${item.id}`} value={item.status} onChange={e=>onProgress(item,e.target.value,Number(performance[item.id] ?? 75))} disabled={busy}><option value="not_started">Not started</option><option value="in_progress">In progress</option><option value="completed">Completed</option></select><label htmlFor={`performance-${item.id}`}>HOW DID IT GO</label><select id={`performance-${item.id}`} value={performance[item.id] ?? 75} onChange={e=>setPerformance(p=>({...p,[item.id]:Number(e.target.value)}))} disabled={item.status==='completed'}><option value="40">Need more practice</option><option value="60">Getting there</option><option value="75">Comfortable</option><option value="90">Went well</option><option value="100">Could teach it</option></select></div></div></article>)}</div>}</>
 }
 
 
@@ -345,7 +389,15 @@ function AlertsPage({ alerts, onRead, busy }) {
 }
 
 
-function MentorProgressPage({ students, onReview, busy, onRefresh }) {
+function EvidenceLinks({ evidence, onDownload, busy }) {
+  if (!evidence.url && !evidence.file_url) return null
+  return <div className="evidence-attachments">
+    {evidence.url && <a href={evidence.url} target="_blank" rel="noreferrer">Open submitted link</a>}
+    {evidence.file_url && <button type="button" className="button button-outline" onClick={() => onDownload(evidence)} disabled={busy}>Download {evidence.original_filename || 'evidence file'}</button>}
+  </div>
+}
+
+function MentorProgressPage({ students, onReview, onDownload, busy, onRefresh }) {
   const [reviewNotes, setReviewNotes] = useState({})
   if (!students.length) {
     return (
@@ -461,7 +513,7 @@ function MentorProgressPage({ students, onReview, busy, onRefresh }) {
                   <div>
                     <strong>{evidence.title}</strong>
                     {evidence.note && <p>{evidence.note}</p>}
-                    <a href={evidence.url} target="_blank" rel="noreferrer">Open submitted evidence ↗</a>
+                    <EvidenceLinks evidence={evidence} onDownload={onDownload} busy={busy}/>
                     <textarea
                       value={reviewNotes[evidence.id] || ''}
                       onChange={event => setReviewNotes(notes => ({ ...notes, [evidence.id]: event.target.value }))}
@@ -486,10 +538,10 @@ function MentorProgressPage({ students, onReview, busy, onRefresh }) {
 }
 
 
-function ReviewsPage({ reviews, onReview, busy }) {
+function ReviewsPage({ reviews, onReview, onDownload, busy }) {
   const [reviewNotes, setReviewNotes] = useState({})
   if (!reviews.length) return <div className="empty-state"><div className="empty-flower">✓</div><h3>You’re all caught up.</h3><p>New student submissions will appear here.</p></div>
-  return <div className="review-list">{reviews.map(e => <article className="panel review-card" key={e.id}><div className="eyebrow">PENDING EVIDENCE</div><h3>{e.title}</h3><p>Submitted by <strong>{e.student}</strong></p>{e.note && <p>{e.note}</p>}<a href={e.url} target="_blank" rel="noreferrer" className="resource-link">↗ Open submitted evidence</a><label className="review-feedback">Feedback for the student<textarea value={reviewNotes[e.id] || ''} onChange={event => setReviewNotes(notes => ({ ...notes, [e.id]: event.target.value }))} rows="2" placeholder="Add a note (optional)" /></label><div className="review-actions"><button className="button button-dark" onClick={() => onReview(e, 'approved', reviewNotes[e.id] || '')} disabled={busy}>Approve ✓</button><button className="button button-outline" onClick={() => onReview(e, 'rejected', reviewNotes[e.id] || '')} disabled={busy}>Request changes ↻</button></div></article>)}</div>
+  return <div className="review-list">{reviews.map(e => <article className="panel review-card" key={e.id}><div className="eyebrow">PENDING EVIDENCE</div><h3>{e.title}</h3><p>Submitted by <strong>{e.student}</strong></p>{e.note && <p>{e.note}</p>}<EvidenceLinks evidence={e} onDownload={onDownload} busy={busy}/><label className="review-feedback">Feedback for the student<textarea value={reviewNotes[e.id] || ''} onChange={event => setReviewNotes(notes => ({ ...notes, [e.id]: event.target.value }))} rows="2" placeholder="Add a note (optional)" /></label><div className="review-actions"><button className="button button-dark" onClick={() => onReview(e, 'approved', reviewNotes[e.id] || '')} disabled={busy}>Approve ✓</button><button className="button button-outline" onClick={() => onReview(e, 'rejected', reviewNotes[e.id] || '')} disabled={busy}>Request changes ↻</button></div></article>)}</div>
 }
 
 function AdminPage({ catalog, users, currentUserId, token, reload, act }) {

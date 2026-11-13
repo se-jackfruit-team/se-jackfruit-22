@@ -48,3 +48,6 @@
 .alert-card h3{font:700 13px Manrope,sans-serif;margin:9px 0 4px}
 .alert-card p{font-size:10px;color:var(--muted);line-height:1.5;margin:0 0 10px}
 @media(max-width:700px){.deadline-row{grid-template-columns:1fr 1fr}.deadline-row label span{grid-column:1/-1}.deadline-row input{grid-column:1/-1}.deadline-row .button{justify-self:start}}
+
+.evidence-attachments{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:7px}.evidence-attachments a{font-size:9px;color:#647653}.evidence-attachments .button{font-size:9px;padding:7px 10px}.evidence-form{grid-template-columns:minmax(180px,1.2fr) minmax(180px,1fr) minmax(150px,1fr) auto}.evidence-file-control{display:grid;align-content:center;gap:4px;color:var(--muted);font-size:8px}.evidence-file-control input[type=file]{width:100%;min-width:0;padding:6px;font-size:9px}.evidence-form .button{white-space:nowrap}
+@media(max-width:760px){.evidence-form{grid-template-columns:1fr 1fr}.evidence-form .button{grid-column:1/-1}}
