@@ -24,6 +24,7 @@
    - [UC-04 Roadmap and progress](#uc-04-generate-roadmap-and-update-milestone-progress-req-5-req-6-req-8-partial)
    - [UC-05 Evidence and review](#uc-05-submit-evidence-and-process-mentoradmin-review-req-7-req-10-partial)
    - [UC-06 Admin roles](#uc-06-admin-views-and-creates-career-roles-req-10-partial)
+   - [UC-07 Deadlines and alerts](#uc-07-set-deadlines-and-receive-reminders-and-milestone-alerts-req-9)
 9. [Requirements-to-test traceability](#9-requirements-to-test-traceability)
 10. [Defect recording and reporting](#10-defect-recording-and-reporting)
 11. [Test execution record](#11-test-execution-record)
@@ -59,7 +60,7 @@ Each use case has at least eight test cases below. The expected results describe
 
 ### 2.2 Out of scope for execution against current code
 
-The following SRS behavior is absent and cannot be verified as implemented: GitHub import (REQ-2), evidence-derived skill mapping (part of REQ-3), roadmap sizing against weekly hours (part of REQ-5), not_interested status (part of REQ-6), file upload and automatic verification (part of REQ-7), periodic/automatic resequencing (REQ-8), reminders and alerts (REQ-9), assigned-mentor access and skill-list management (part of REQ-10). Add test cases for these only when their implementation and acceptance details are agreed.
+The following SRS behavior is absent and cannot be verified as implemented: GitHub import (REQ-2), evidence-derived skill mapping (part of REQ-3), roadmap sizing against weekly hours (part of REQ-5), not_interested status (part of REQ-6), file upload and automatic verification (part of REQ-7), periodic/automatic resequencing (REQ-8), assigned-mentor access and skill-list management (part of REQ-10). Email delivery for alerts is optional and requires SMTP configuration.
 
 ## 3. Test environment and tools
 
@@ -223,6 +224,19 @@ All cases below are planned and unexecuted. Actual Result and Pass/Fail are inte
 | TC-58 | **Preconditions:** Student token<br>**Steps:** Read/change admin resources or mentor review queue<br>**Test data:** Valid student token | HTTP 403 |  |  |
 | TC-59 | **Preconditions:** Two student accounts; first has profile and roadmap<br>**Steps:** Second reads its own profile/roadmap and attempts first student's item update<br>**Test data:** First student's item id | Only second student's data is returned; cross-student update returns HTTP 404 |  |  |
 
+### UC-07: Set deadlines and receive reminders and milestone alerts (REQ-9)
+
+| ID | Preconditions, steps, and test data | Expected result | Actual Result | Pass/Fail |
+|---|---|---|---|---|
+| TC-60 | **Preconditions:** Student token; own roadmap item exists<br>**Steps:** PATCH its deadline with an ISO timestamp and UTC offset<br>**Test data:** Local time with +05:30 offset | HTTP 200; deadline is returned normalized to UTC |  |  |
+| TC-61 | **Preconditions:** Student token; own roadmap item exists<br>**Steps:** PATCH deadline without an offset | HTTP 422; ambiguous local timestamp rejected |  |  |
+| TC-62 | **Preconditions:** Student token; item is due within 24 hours<br>**Steps:** Run reminder sweep; GET /api/alerts | One due-soon alert exists and its timestamp is correct |  |  |
+| TC-63 | **Preconditions:** Student token; item deadline has passed<br>**Steps:** Run reminder sweep repeatedly | One overdue alert exists for that deadline |  |  |
+| TC-64 | **Preconditions:** Student token; due-soon alert exists<br>**Steps:** Change or clear the deadline; GET /api/alerts | Alert for the previous deadline is no longer shown |  |  |
+| TC-65 | **Preconditions:** Student token; roadmap has four or more milestones<br>**Steps:** Complete enough milestones to cross 25%, 50%, 75%, and 100% | One alert is created for each crossed threshold, without duplicates |  |  |
+| TC-66 | **Preconditions:** Student owns an alert<br>**Steps:** Mark own alert read, then try another user's alert | Own alert becomes read; other user's alert returns HTTP 404 |  |  |
+| TC-67 | **Preconditions:** SMTP is configured<br>**Steps:** Trigger an alert, then poll repeatedly | One email attempt is made; in-app alert remains available |  |  |
+
 ## 9. Requirements-to-test traceability
 
 **Status labels:** Implemented means the described behavior is present; Partially implemented means only some SRS behavior is present; Missing means no implementation was found. A planned test ID is not evidence of execution or a pass.
@@ -239,16 +253,16 @@ The test IDs below are planned coverage. “Not implemented” means the require
 | REQ-6 | Explain rationale and allow completion/in-progress/not-interested | TC-29 to TC-30 | Partially implemented: rationale and three states; not_interested absent |
 | REQ-7 | Upload/link proof and automatic/mentor verification | TC-34 to TC-43 | Partially implemented: URL/note and manual mentor/admin review |
 | REQ-8 | Periodic recalculation and resequencing | TC-31 | Partially implemented: score changes on completion; no periodic/automatic roadmap update |
-| REQ-9 | Reminders and milestone alerts | None | Missing |
+| REQ-9 | Reminders and milestone alerts | TC-60 to TC-67 | Implemented in-app with optional SMTP email delivery |
 | REQ-10 | Assigned mentor review; admin catalog and skill list | TC-40 to TC-59 | Partially implemented: shared queue, role catalog creation, and admin account-role management; no assignment or standalone skill-management UI |
 
 ### 9.1 Test coverage gaps
 
-The existing backend test module has seven pytest workflow tests. Source inspection found tests for a student profile/gap/roadmap/evidence flow, student denial from mentor queue, login, mentor approval, duplicate registration/invalid progress, profile update, and admin-only role creation. This is a source inventory only; it does not imply those tests were run or passed.
+The existing backend test module has twelve pytest workflow tests. These cover the student workflow, mentor evidence review and progress, deadline alert timing and deduplication, roadmap threshold alerts, optional email delivery, and core account/admin behavior.
 
 Additional planned coverage includes invalid emails/passwords, profile score bounds and duplicate skills, target-role errors, gap priority/match boundaries, roadmap ownership, rejection transitions, invalid review states, admin payload validation, and AI fallback. Frontend/browser testing is not present in the repository.
 
-The missing SRS features listed in Section 2.2 need implementation decisions and acceptance criteria before executable test cases can be finalized.
+The remaining missing SRS features listed in Section 2.2 need implementation decisions and acceptance criteria before executable test cases can be finalized.
 
 ## 10. Defect recording and reporting
 

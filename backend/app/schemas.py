@@ -1,5 +1,6 @@
 import re
 from typing import Literal
+from datetime import datetime, timezone
 
 from pydantic import BaseModel, Field, HttpUrl, field_validator
 
@@ -57,6 +58,19 @@ class TargetIn(BaseModel):
 class StatusIn(BaseModel):
     status: str
     performance_score: int | None = Field(default=None, ge=0, le=100)
+
+
+class DeadlineIn(BaseModel):
+    due_at: datetime | None
+
+    @field_validator("due_at")
+    @classmethod
+    def normalize_deadline(cls, value: datetime | None):
+        if value is None:
+            return None
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("Deadline must include a timezone offset")
+        return value.astimezone(timezone.utc)
 
 
 class EvidenceIn(BaseModel):

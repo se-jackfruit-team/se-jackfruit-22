@@ -1,5 +1,6 @@
 import os
 import bcrypt
+from datetime import datetime, timedelta, timezone
 os.environ["DATABASE_URL"] = "sqlite:///./test_upskill.db"
 os.environ["SECRET_KEY"] = "test-secret-that-is-long-and-only-used-for-tests"
 
@@ -683,3 +684,154 @@ def test_only_approved_evidence_updates_score_and_approval_is_idempotent():
     refreshed = client.get("/api/roadmap", headers=headers).json()
     completed_item = next(roadmap_item for roadmap_item in refreshed if roadmap_item["id"] == item["id"])
     assert completed_item["status"] == "completed"
+
+
+def test_deadline_alerts_are_timezone_aware_and_not_duplicated():
+    token = register("deadline-alerts@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+    catalog = client.get("/api/catalog", headers=headers).json()
+    client.put("/api/target", headers=headers, json={"role_id": catalog["roles"][0]["id"]})
+    roadmap = client.post("/api/roadmap/generate", headers=headers).json()
+    item = roadmap[0]
+
+    deadline_utc = datetime.now(timezone.utc) + timedelta(hours=12)
+    local_offset = timezone(timedelta(hours=5, minutes=30))
+    local_deadline = deadline_utc.astimezone(local_offset)
+    saved = client.patch(
+        f"/api/roadmap/{item['id']}/deadline",
+        headers=headers,
+        json={"due_at": local_deadline.isoformat()},
+    )
+    assert saved.status_code == 200
+    returned_deadline = datetime.fromisoformat(saved.json()["due_at"].replace("Z", "+00:00"))
+    assert returned_deadline == deadline_utc
+
+    naive = client.patch(
+        f"/api/roadmap/{item['id']}/deadline",
+        headers=headers,
+        json={"due_at": "2030-01-01T10:00:00"},
+    )
+    assert naive.status_code == 422
+
+    from app.reminders import sweep_due_alerts
+    sweep_due_alerts()
+    first = client.get("/api/alerts", headers=headers).json()
+    repeated = client.get("/api/alerts", headers=headers).json()
+    due_soon = [alert for alert in first if alert["kind"] == "deadline_soon"]
+    assert len(due_soon) == 1
+    assert [alert["id"] for alert in repeated if alert["kind"] == "deadline_soon"] == [due_soon[0]["id"]]
+
+    marked_read = client.patch(f"/api/alerts/{due_soon[0]['id']}/read", headers=headers)
+    assert marked_read.status_code == 200
+    assert marked_read.json()["read_at"] is not None
+
+    overdue_deadline = datetime.now(timezone.utc) - timedelta(hours=1)
+    client.patch(
+        f"/api/roadmap/{item['id']}/deadline",
+        headers=headers,
+        json={"due_at": overdue_deadline.isoformat()},
+    )
+    overdue = client.get("/api/alerts", headers=headers).json()
+    overdue_alerts = [alert for alert in overdue if alert["kind"] == "deadline_overdue"]
+    assert len(overdue_alerts) == 1
+    again = client.get("/api/alerts", headers=headers).json()
+    assert [alert["id"] for alert in again if alert["kind"] == "deadline_overdue"] == [overdue_alerts[0]["id"]]
+
+    cleared = client.patch(
+        f"/api/roadmap/{item['id']}/deadline",
+        headers=headers,
+        json={"due_at": None},
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["due_at"] is None
+    assert client.get("/api/alerts", headers=headers).json() == []
+
+
+def test_milestone_progress_alerts_fire_at_thresholds_once():
+    token = register("milestone-alerts@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+    catalog = client.get("/api/catalog", headers=headers).json()
+    role = next(role for role in catalog["roles"] if role["name"] == "Full-Stack Developer")
+    client.put("/api/target", headers=headers, json={"role_id": role["id"]})
+    roadmap = client.post("/api/roadmap/generate", headers=headers).json()
+    assert len(roadmap) >= 4
+
+    for item in roadmap[:2]:
+        response = client.patch(f"/api/roadmap/{item['id']}", headers=headers, json={"status": "completed"})
+        assert response.status_code == 200
+
+    alerts = client.get("/api/alerts", headers=headers).json()
+    progress = [alert for alert in alerts if alert["kind"] == "milestone_progress"]
+    assert [alert["threshold"] for alert in progress] == [25]
+    first_ids = [alert["id"] for alert in progress]
+
+    # Repeating a completed update and polling alerts must not duplicate the alert.
+    client.patch(f"/api/roadmap/{roadmap[0]['id']}", headers=headers, json={"status": "completed"})
+    again = client.get("/api/alerts", headers=headers).json()
+    assert [alert["id"] for alert in again if alert["kind"] == "milestone_progress"] == first_ids
+
+    for item in roadmap[2:4]:
+        response = client.patch(f"/api/roadmap/{item['id']}", headers=headers, json={"status": "completed"})
+        assert response.status_code == 200
+    crossed_half = client.get("/api/alerts", headers=headers).json()
+    thresholds = {alert["threshold"] for alert in crossed_half if alert["kind"] == "milestone_progress"}
+    assert thresholds == {25, 50}
+
+    for item in roadmap[4:6]:
+        response = client.patch(f"/api/roadmap/{item['id']}", headers=headers, json={"status": "completed"})
+        assert response.status_code == 200
+    crossed_three_quarters = client.get("/api/alerts", headers=headers).json()
+    thresholds = {alert["threshold"] for alert in crossed_three_quarters if alert["kind"] == "milestone_progress"}
+    assert thresholds == {25, 50, 75}
+
+    final = client.patch(f"/api/roadmap/{roadmap[6]['id']}", headers=headers, json={"status": "completed"})
+    assert final.status_code == 200
+    completed = client.get("/api/alerts", headers=headers).json()
+    thresholds = {alert["threshold"] for alert in completed if alert["kind"] == "milestone_progress"}
+    assert thresholds == {25, 50, 75, 100}
+
+
+def test_configured_email_delivery_sends_a_milestone_alert_once(monkeypatch):
+    from app import reminders
+
+    sent_messages = []
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout):
+            self.host = host
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            return False
+
+        def starttls(self):
+            pass
+
+        def send_message(self, message):
+            sent_messages.append(message)
+
+    monkeypatch.setenv("SMTP_HOST", "mail.example.test")
+    monkeypatch.setenv("SMTP_FROM", "pathfinder@example.test")
+    monkeypatch.setenv("SMTP_USE_TLS", "true")
+    monkeypatch.setattr(reminders.smtplib, "SMTP", FakeSMTP)
+
+    token = register("milestone-email@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+    catalog = client.get("/api/catalog", headers=headers).json()
+    role = next(role for role in catalog["roles"] if role["name"] == "Full-Stack Developer")
+    client.put("/api/target", headers=headers, json={"role_id": role["id"]})
+    roadmap = client.post("/api/roadmap/generate", headers=headers).json()
+
+    for item in roadmap[:2]:
+        response = client.patch(f"/api/roadmap/{item['id']}", headers=headers, json={"status": "completed"})
+        assert response.status_code == 200
+
+    assert len(sent_messages) == 1
+    assert sent_messages[0]["To"] == "milestone-email@example.com"
+    assert "25% roadmap milestone" in sent_messages[0]["Subject"]
+
+    client.patch(f"/api/roadmap/{roadmap[0]['id']}", headers=headers, json={"status": "completed"})
+    client.get("/api/alerts", headers=headers)
+    assert len(sent_messages) == 1

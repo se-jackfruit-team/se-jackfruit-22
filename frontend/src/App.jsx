@@ -30,6 +30,7 @@ function App() {
   const [reviews, setReviews] = useState([])
   const [studentProgress, setStudentProgress] = useState([])
   const [adminUsers, setAdminUsers] = useState([])
+  const [alerts, setAlerts] = useState([])
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
 
@@ -37,11 +38,17 @@ function App() {
     const [me, data, resources] = await Promise.all([request('/me', activeToken), request('/catalog', activeToken), request('/learning-resources', activeToken)])
     setUser(me); setCatalog(data); setLearningResources(resources)
     if (me.role === 'student') {
-      const p = await request('/profile', activeToken)
+      const [p, alertData] = await Promise.all([
+        request('/profile', activeToken),
+        request('/alerts', activeToken),
+      ])
       setProfile({ weekly_hours: p.weekly_hours, skills: p.skills, courses: p.courses || [], projects: p.projects || [], github_username: p.github_username || '', github_projects: p.github_projects || [] })
+      setAlerts(alertData)
       if (me.target_role_id) {
         const [a, r, e] = await Promise.all([request('/analysis', activeToken), request('/roadmap', activeToken), request('/evidence/mine', activeToken)])
         setAnalysis(a); setRoadmap(r); setEvidence(e)
+      } else {
+        setAnalysis(null); setRoadmap([]); setEvidence([])
       }
     } else if (me.role === 'mentor' || me.role === 'admin') {
       const [reviewData, progressData] = await Promise.all([
@@ -69,6 +76,23 @@ function App() {
     if (token) loadSession().catch((err) => setMessage(err.message))
     return () => window.removeEventListener('auth:expired', expireSession)
   }, [token])
+
+  useEffect(() => {
+    if (!token || user?.role !== 'student') return
+    const pollAlerts = async () => {
+      try {
+        setAlerts(await request('/alerts', token))
+      } catch (err) {
+        if (err.status === 401) {
+          localStorage.removeItem('upskill-token')
+          setToken(null)
+          setUser(null)
+        }
+      }
+    }
+    const timer = window.setInterval(pollAlerts, 60_000)
+    return () => window.clearInterval(timer)
+  }, [token, user?.role])
 
   async function act(fn, success = '') {
     setBusy(true); setMessage('')
@@ -138,6 +162,25 @@ function App() {
     }, status === 'completed' ? 'Progress saved. Your next recommendations have been adjusted.' : 'Progress updated.')
   }
 
+  async function saveDeadline(item, localDateTime) {
+    await act(async () => {
+      const deadline = localDateTime ? new Date(localDateTime) : null
+      if (deadline && Number.isNaN(deadline.getTime())) throw new Error('Choose a valid deadline.')
+      await request(`/roadmap/${item.id}/deadline`, token, {
+        method: 'PATCH',
+        body: JSON.stringify({ due_at: deadline ? deadline.toISOString() : null }),
+      })
+      await loadSession()
+    }, localDateTime ? 'Milestone deadline saved.' : 'Milestone deadline cleared.')
+  }
+
+  async function markAlertRead(alert) {
+    await act(async () => {
+      await request(`/alerts/${alert.id}/read`, token, { method: 'PATCH' })
+      setAlerts(await request('/alerts', token))
+    }, 'Alert marked as read.')
+  }
+
   async function submitEvidence(event, item) {
     event.preventDefault(); const data = new FormData(event.currentTarget)
     await act(async () => {
@@ -156,6 +199,7 @@ function App() {
 
   const done = roadmap.filter((x) => x.status === 'completed').length
   const completion = roadmap.length ? Math.round(done / roadmap.length * 100) : 0
+  const unreadAlertCount = alerts.filter((alert) => !alert.read_at).length
 
   if (!token) return <AuthPage onSubmit={authenticate} message={message} busy={busy} />
 
@@ -170,6 +214,7 @@ function App() {
           <NavItem active={page === 'gaps'} onClick={() => setPage('gaps')} icon="G">Skill gaps</NavItem>
           <NavItem active={page === 'roadmap'} onClick={() => setPage('roadmap')} icon="M">My roadmap <span className="nav-count">{roadmap.length}</span></NavItem>
           <NavItem active={page === 'resources'} onClick={() => setPage('resources')} icon="R">Learning resources</NavItem>
+          <NavItem active={page === 'alerts'} onClick={() => setPage('alerts')} icon="!">Alerts {unreadAlertCount > 0 && <span className="nav-count">{unreadAlertCount}</span>}</NavItem>
         </nav>
       ) : (
         <nav>
@@ -186,7 +231,8 @@ function App() {
         {user?.role === 'student' && page === 'home' && <StudentHome user={user} analysis={analysis} roadmap={roadmap} completion={completion} evidence={evidence} setPage={setPage} />}
         {user?.role === 'student' && page === 'profile' && <ProfilePage catalog={catalog} profile={profile} setProfile={setProfile} onSubmit={saveProfile} onGithubImport={importGithub} onGithubDisconnect={disconnectGithub} busy={busy} />}
         {user?.role === 'student' && page === 'gaps' && <GapPage catalog={catalog} analysis={analysis} onChoose={chooseRole} onGenerate={generateRoadmap} busy={busy} />}
-        {user?.role === 'student' && page === 'roadmap' && <RoadmapPage roadmap={roadmap} evidence={evidence} onProgress={progress} onEvidence={submitEvidence} busy={busy} />}
+        {user?.role === 'student' && page === 'roadmap' && <><RoadmapPage roadmap={roadmap} evidence={evidence} onProgress={progress} onEvidence={submitEvidence} busy={busy} /><DeadlinePlanner roadmap={roadmap} onSave={saveDeadline} busy={busy} /></>}
+        {user?.role === 'student' && page === 'alerts' && <AlertsPage alerts={alerts} onRead={markAlertRead} busy={busy} />}
         {(user?.role === 'mentor' || user?.role === 'admin') && page === 'progress' && <MentorProgressPage students={studentProgress} onReview={review} busy={busy} onRefresh={() => act(() => loadSession(), 'Progress refreshed.')} />}
         {(user?.role === 'mentor' || user?.role === 'admin') && page === 'reviews' && <ReviewsPage reviews={reviews} onReview={review} busy={busy} />}
         {user?.role === 'student' && page === 'resources' && <LearningResourcesPage resources={learningResources} skills={catalog.skills} />}
@@ -236,6 +282,66 @@ function RoadmapPage({ roadmap, evidence, onProgress, onEvidence, busy }) {
   const [performance, setPerformance] = useState({})
   const done = roadmap.filter(x=>x.status==='completed').length
   return <><div className="roadmap-summary"><div><span className="eyebrow">YOUR PERSONAL LEARNING PLAN</span><h2>One milestone at a time.</h2><p>Prioritized for your skill gaps and profile. Rate completed steps to update your skill estimates and recommendations.</p><p className="personalization-note">Recommendation engine: {roadmap[0]?.recommendation_engine || 'Adaptive profile recommender'}.</p></div><div className="progress-ring" style={{'--progress':`${roadmap.length ? done/roadmap.length*100 : 0}%`}}><div><strong>{roadmap.length?Math.round(done/roadmap.length*100):0}%</strong><span>complete</span></div></div></div>{!roadmap.length ? <div className="empty-state"><div className="empty-flower">*</div><h3>Your next step is just around the corner.</h3><p>Choose a career role in Skill gaps, then build your personalised roadmap.</p></div> : <div className="roadmap-list">{roadmap.map((item,i)=><article className={`roadmap-card ${item.status==='completed'?'is-completed':''}`} key={item.id}><div className="roadmap-step"><span className="timeline-dot">{item.status==='completed'?'?':String(i+1).padStart(2,'0')}</span>{i<roadmap.length-1&&<span className="timeline-line"></span>}</div><div className="roadmap-body"><div className="roadmap-card-top"><div><span className="eyebrow">MILESTONE {String(i+1).padStart(2,'0')} {item.skill.toUpperCase()}</span><h3>{item.title}</h3></div><span className={`progress-tag ${item.status}`}>{item.status.replace('_',' ')}</span></div><div className="why-box"><span>*</span><p><strong>Why this resource</strong>{item.reason}</p></div><a className="resource-link" href={item.resource_url} target="_blank" rel="noreferrer"><span className="resource-icon">R</span><span>{item.resource_title || 'LEARNING RESOURCE'}<small>{item.resource_type ? item.resource_type + ' · ' + item.resource_difficulty : new URL(item.resource_url).hostname}</small></span><span className="external-arrow">&gt;</span></a><div className="project-box"><span className="project-icon">P</span><p><strong>Try it yourself</strong>{item.project}</p></div><a className="resource-link certification-link" href={item.certification_url} target="_blank" rel="noreferrer"><span className="resource-icon">C</span><span>OPTIONAL CERTIFICATION<small>{item.certification}</small></span><span className="external-arrow">&gt;</span></a><form className="evidence-form" onSubmit={e=>onEvidence(e,item)}><input name="url" type="url" placeholder="https:// link to your project or certificate" required aria-label="Evidence link"/><input name="note" placeholder="Add a note (optional)" aria-label="Evidence note"/><button className="button button-outline" disabled={busy}>Send for review</button></form>{evidence.filter(e=>e.item_id===item.id).map(e=><div className={`evidence-status ${e.status}`} key={e.id}>Evidence {e.status}{e.reviewer_note?` ? ${e.reviewer_note}`:''}</div>)}<div className="card-actions"><label htmlFor={`progress-${item.id}`}>UPDATE PROGRESS</label><select id={`progress-${item.id}`} value={item.status} onChange={e=>onProgress(item,e.target.value,Number(performance[item.id] ?? 75))} disabled={busy}><option value="not_started">Not started</option><option value="in_progress">In progress</option><option value="completed">Completed</option></select><label htmlFor={`performance-${item.id}`}>HOW DID IT GO</label><select id={`performance-${item.id}`} value={performance[item.id] ?? 75} onChange={e=>setPerformance(p=>({...p,[item.id]:Number(e.target.value)}))} disabled={item.status==='completed'}><option value="40">Need more practice</option><option value="60">Getting there</option><option value="75">Comfortable</option><option value="90">Went well</option><option value="100">Could teach it</option></select></div></div></article>)}</div>}</>
+}
+
+
+function toLocalDateTimeInput(value) {
+  if (!value) return ''
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return ''
+  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000)
+  return local.toISOString().slice(0, 16)
+}
+
+function DeadlinePlanner({ roadmap, onSave, busy }) {
+  if (!roadmap.length) return null
+  return (
+    <section className="panel deadline-planner">
+      <div className="eyebrow">PLAN YOUR TIME</div>
+      <h3>Milestone deadlines</h3>
+      <p>Set the date and time in your device’s local timezone. Pathfinder stores it in UTC.</p>
+      <div className="deadline-list">
+        {roadmap.map(item => <DeadlineRow key={item.id} item={item} onSave={onSave} busy={busy} />)}
+      </div>
+    </section>
+  )
+}
+
+function DeadlineRow({ item, onSave, busy }) {
+  const [value, setValue] = useState(() => toLocalDateTimeInput(item.due_at))
+  useEffect(() => setValue(toLocalDateTimeInput(item.due_at)), [item.due_at])
+  return (
+    <form className="deadline-row" onSubmit={event => { event.preventDefault(); onSave(item, value) }}>
+      <label>
+        <span><strong>{item.title}</strong><small>{item.skill}</small></span>
+        <input type="datetime-local" value={value} onChange={event => setValue(event.target.value)} />
+      </label>
+      <button className="button button-dark" disabled={busy}>Save</button>
+      {item.due_at && <button type="button" className="button button-outline" disabled={busy} onClick={() => { setValue(''); onSave(item, '') }}>Clear</button>}
+    </form>
+  )
+}
+
+function AlertsPage({ alerts, onRead, busy }) {
+  if (!alerts.length) {
+    return <div className="empty-state"><div className="empty-flower">!</div><h3>You’re all caught up.</h3><p>Upcoming deadlines and roadmap milestones will appear here.</p></div>
+  }
+  const dateText = value => value ? new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(value)) : ''
+  return (
+    <div className="alert-list">
+      {alerts.map(alert => (
+        <article className={`panel alert-card ${alert.read_at ? 'is-read' : ''}`} key={alert.id}>
+          <div className="alert-card-top">
+            <span className={`alert-kind ${alert.kind}`}>{alert.kind === 'deadline_soon' ? 'DUE SOON' : alert.kind === 'deadline_overdue' ? 'OVERDUE' : 'ROADMAP MILESTONE'}</span>
+            {alert.deadline_at && <time dateTime={alert.deadline_at}>{dateText(alert.deadline_at)}</time>}
+          </div>
+          <h3>{alert.title}</h3>
+          <p>{alert.message}</p>
+          {!alert.read_at && <button className="button button-outline" onClick={() => onRead(alert)} disabled={busy}>Mark as read</button>}
+        </article>
+      ))}
+    </div>
+  )
 }
 
 
@@ -403,7 +509,7 @@ function pageTitle(page, role) {
     if (page === 'progress') return 'Student progress'
     return 'Overview'
   }
-  return ({ home: 'Overview', profile: 'My skills', gaps: 'Skill gaps', roadmap: 'My roadmap', resources: 'Learning resources' })[page] || 'Overview'
+  return ({ home: 'Overview', profile: 'My skills', gaps: 'Skill gaps', roadmap: 'My roadmap', resources: 'Learning resources', alerts: 'Alerts' })[page] || 'Overview'
 }
 function pageHeading(page, name, role) {
   if (role !== 'student') {
@@ -412,7 +518,7 @@ function pageHeading(page, name, role) {
     if (page === 'progress') return 'Every step tells a story.'
     return `Welcome back, ${name?.split(' ')[0] || 'there'}.`
   }
-  return ({ home: `Welcome back, ${name?.split(' ')[0] || 'there'}.`, profile: 'A little about your skills.', gaps: 'See where you could grow.', roadmap: 'Your path is taking shape.', resources: 'A library for your learning.' })[page] || 'Welcome.'
+  return ({ home: `Welcome back, ${name?.split(' ')[0] || 'there'}.`, profile: 'A little about your skills.', gaps: 'See where you could grow.', roadmap: 'Your path is taking shape.', resources: 'A library for your learning.', alerts: 'Stay on top of your next steps.' })[page] || 'Welcome.'
 }
 function pageSubtitle(page, role) {
   if (role !== 'student') {
@@ -421,7 +527,7 @@ function pageSubtitle(page, role) {
     if (page === 'progress') return 'Track student milestones and learning progress.'
     return ''
   }
-  return ({ home: 'Every journey is different. Yours starts right where you are.', profile: 'There is no perfect score. Just an honest place to begin.', gaps: 'A gap is not a setback. It is a direction.', roadmap: 'A thoughtful next step, picked just for you.', resources: 'Explore curated learning materials by skill and type.' })[page] || ''
+  return ({ home: 'Every journey is different. Yours starts right where you are.', profile: 'There is no perfect score. Just an honest place to begin.', gaps: 'A gap is not a setback. It is a direction.', roadmap: 'A thoughtful next step, picked just for you.', resources: 'Explore curated learning materials by skill and type.', alerts: 'Upcoming deadlines and progress milestones.' })[page] || ''
 }
 
 export default App
