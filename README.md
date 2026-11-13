@@ -48,18 +48,23 @@ The API listens at `http://127.0.0.1:8000`; interactive API docs are at `http://
 
 ### 2. Start the web app (PowerShell window 2)
 
+Open a second PowerShell terminal from the repository root:
+
 ```powershell
-cd "C:\Users\mahat\OneDrive\Desktop\se\se-jackfruit-22\frontend"
+cd frontend
 npm install
 npm.cmd run dev -- --host 127.0.0.1 --port 5173
 ```
 
-Open `http://127.0.0.1:5173`. The Vite development server connects to the API at `http://127.0.0.1:8000/api`. Sign in with the mentor/admin demo credentials above to inspect their role-specific workspaces; sign out before switching accounts.
+Open `http://127.0.0.1:5173`.
+
+The Vite development server connects to the API at `http://127.0.0.1:8000/api`.
+
+Sign in using the mentor or admin credentials configured in the first terminal. For a quick local demo, use the credentials specified by `MENTOR_EMAIL`, `MENTOR_PASSWORD`, `ADMIN_EMAIL`, and `ADMIN_PASSWORD`. These accounts are created at backend startup if they do not already exist. Student accounts are created through the sign-up screen.
+
+For mentor/admin testing, use separate private browser windows or sign out before switching accounts.
 
 The demo secret and passwords are for localhost use only. Do not use them outside a local demo or expose them in a public deployment.
-
-Optional: to enable LLM-generated project ideas, set `OPENAI_API_KEY` and `OPENAI_MODEL` (default `gpt-6-luna`) in the backend window before starting the API. OpenAI API usage may incur charges.
-
 ## Verify
 
 Run backend API tests from `backend` with the virtual environment activated:
