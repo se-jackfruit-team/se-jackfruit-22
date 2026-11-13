@@ -7,3 +7,20 @@
 
 .experience-section{border-top:1px solid var(--line);padding-top:19px;margin-top:22px}.experience-heading{display:flex;align-items:center;justify-content:space-between;gap:14px}.experience-heading h3{font:700 14px Manrope;margin:0 0 4px}.experience-heading p{font-size:10px;color:#85877c;margin:0}.experience-heading .button{font-size:9px;padding:8px 11px}.experience-row{display:grid;grid-template-columns:1fr 1.3fr 1fr 130px auto;gap:9px;align-items:end;border:1px solid #eeede7;border-radius:9px;padding:12px;margin-top:10px}.experience-row label{font-size:9px;color:#77796f}.experience-row input,.experience-row textarea,.experience-row select{display:block;width:100%;margin-top:5px;border:1px solid #e9e8e1;border-radius:6px;padding:9px;font:inherit;font-size:10px;background:#fff}.experience-remove{border:0;background:transparent;color:#9a6855;font-size:9px;padding:9px 4px;cursor:pointer}.card-actions{flex-wrap:wrap}.card-actions select{max-width:170px}.certification-link{background:#fbfaf6}@media(max-width:760px){.experience-row{grid-template-columns:1fr 1fr}.experience-row label:nth-child(2){grid-column:1/-1}.experience-remove{justify-self:start}.experience-heading{align-items:flex-start}}
 .personalization-note{font-size:9px;color:#85877c;margin:6px 0}.gap-skill small{display:block;font-weight:400;color:#96978d;font-size:8px;margin:3px 0 0 22px}
+
+.student-milestones{margin:10px 0 16px;border-top:1px solid var(--line)}
+.student-milestone{display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--line)}
+.student-milestone-number{font-size:9px;color:var(--muted);font-weight:700}
+.student-milestone-title{display:grid;gap:3px;flex:1;min-width:0}
+.student-milestone-title strong{font-size:10px;overflow-wrap:anywhere}
+.student-milestone-title small{font-size:9px;color:var(--muted)}
+.student-pending-reviews{border-top:1px solid var(--line);padding-top:13px;margin-top:14px}
+.student-evidence{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 0;border-bottom:1px solid var(--line)}
+.student-evidence>div:first-child{min-width:0}
+.student-evidence strong{font-size:10px}
+.student-evidence p{font-size:9px;color:var(--muted);margin:5px 0}
+.student-evidence a{font-size:9px;color:#647653}
+.student-evidence textarea,.review-feedback textarea{display:block;width:100%;margin-top:8px;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--paper);font:inherit;font-size:9px;resize:vertical}
+.review-feedback{display:block;margin-top:10px;color:var(--muted);font-size:9px}
+.student-evidence .review-actions{margin-top:0;flex-wrap:wrap}
+@media(max-width:520px){.student-evidence{align-items:flex-start;flex-direction:column}.student-milestone{flex-wrap:wrap}.student-milestone-title{flex-basis:calc(100% - 40px)}}

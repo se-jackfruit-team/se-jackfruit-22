@@ -125,3 +125,122 @@ def test_only_admin_can_add_career_roles():
     created = client.post("/api/admin/roles", headers={"Authorization": f"Bearer {admin_token}"}, json=payload)
     assert created.status_code == 201
     assert created.json()["name"] == "Product Designer"
+
+
+def test_mentor_can_view_student_progress_and_review_pending_evidence():
+    student_token = register("progress-student@example.com")
+    student_headers = {
+        "Authorization": f"Bearer {student_token}"
+    }
+
+    catalog = client.get(
+        "/api/catalog",
+        headers=student_headers
+    ).json()
+
+    client.put(
+        "/api/target",
+        headers=student_headers,
+        json={"role_id": catalog["roles"][0]["id"]}
+    )
+
+    roadmap = client.post(
+        "/api/roadmap/generate",
+        headers=student_headers
+    ).json()
+
+    submitted = client.post(
+        "/api/evidence",
+        headers=student_headers,
+        json={"item_id": roadmap[0]["id"], "url": "https://example.com/progress-proof", "note": "First milestone proof"}
+    )
+    assert submitted.status_code == 201
+
+    # Create a mentor account
+    with SessionLocal() as db:
+        mentor = User(
+            name="Progress Mentor",
+            email="progress-mentor@example.com",
+            role="mentor",
+            password_hash="unused"
+        )
+        db.add(mentor)
+        db.commit()
+        db.refresh(mentor)
+
+        from app.auth import issue_token
+        mentor_token = issue_token(mentor)
+
+    mentor_headers = {
+        "Authorization": f"Bearer {mentor_token}"
+    }
+
+    response = client.get(
+        "/api/mentor/progress",
+        headers=mentor_headers
+    )
+
+    assert response.status_code == 200
+
+    student = next(
+        item for item in response.json()
+        if item["email"] == "progress-student@example.com"
+    )
+
+    assert student["total_milestones"] == len(roadmap)
+    assert student["completed_milestones"] == 0
+    assert student["in_progress_milestones"] == 1
+    assert student["completion_percentage"] == 0
+    assert student["milestones"][0]["id"] == roadmap[0]["id"]
+    assert student["milestones"][0]["title"] == roadmap[0]["title"]
+    assert student["milestones"][0]["status"] == "in_progress"
+    assert student["pending_evidence"] == 1
+    assert student["pending_reviews"][0]["id"] == submitted.json()["id"]
+    assert student["pending_reviews"][0]["url"] == "https://example.com/progress-proof"
+
+    # Approving from the same review endpoint completes the linked milestone.
+    reviewed = client.patch(
+        f"/api/mentor/reviews/{submitted.json()['id']}",
+        headers=mentor_headers,
+        json={"status": "approved", "reviewer_note": "Evidence reviewed."}
+    )
+    assert reviewed.status_code == 200
+    assert reviewed.json()["reviewer_note"] == "Evidence reviewed."
+    refreshed = client.get("/api/mentor/progress", headers=mentor_headers).json()
+    student = next(item for item in refreshed if item["email"] == "progress-student@example.com")
+    assert student["completed_milestones"] == 1
+    assert student["pending_evidence"] == 0
+    assert student["pending_reviews"] == []
+    assert next(item for item in student["milestones"] if item["id"] == roadmap[0]["id"])["status"] == "completed"
+
+    # Students must not access mentor progress
+    denied = client.get(
+        "/api/mentor/progress",
+        headers=student_headers
+    )
+    assert denied.status_code == 403
+
+
+def test_admin_can_view_student_without_a_roadmap_in_progress_overview():
+    register("no-roadmap-yet@example.com")
+
+    with SessionLocal() as db:
+        admin = User(name="Progress Admin", email="progress-admin@example.com", role="admin", password_hash="unused")
+        db.add(admin)
+        db.commit()
+        db.refresh(admin)
+
+        from app.auth import issue_token
+        admin_token = issue_token(admin)
+
+    response = client.get(
+        "/api/mentor/progress",
+        headers={"Authorization": f"Bearer {admin_token}"}
+    )
+    assert response.status_code == 200
+
+    student = next(item for item in response.json() if item["email"] == "no-roadmap-yet@example.com")
+    assert student["total_milestones"] == 0
+    assert student["completion_percentage"] == 0
+    assert student["milestones"] == []
+    assert student["pending_evidence"] == 0

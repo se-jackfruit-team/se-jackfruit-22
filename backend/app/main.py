@@ -7,7 +7,7 @@ import bcrypt
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from .auth import current_user, issue_token, require_role
 from .database import Base, SessionLocal, engine, get_db
@@ -316,6 +316,80 @@ def my_evidence(db: Session = Depends(get_db), user: User = Depends(require_role
 @app.get("/api/mentor/reviews")
 def reviews(db: Session = Depends(get_db), user: User = Depends(require_role("mentor", "admin"))):
     return [evidence_json(x) for x in db.scalars(select(Evidence).where(Evidence.status == "pending").order_by(Evidence.id)).all()]
+
+
+@app.get("/api/mentor/progress")
+def mentor_progress(
+    db: Session = Depends(get_db),
+    user: User = Depends(require_role("mentor", "admin"))
+):
+    students = db.scalars(
+        select(User)
+        .where(User.role == "student")
+        .order_by(User.name)
+    ).all()
+    if not students:
+        return []
+
+    student_ids = [student.id for student in students]
+    roadmaps = db.scalars(
+        select(RoadmapItem)
+        .where(RoadmapItem.user_id.in_(student_ids))
+        .order_by(RoadmapItem.user_id, RoadmapItem.order)
+        .options(joinedload(RoadmapItem.skill))
+    ).all()
+    roadmap_by_student: dict[int, list[RoadmapItem]] = {student_id: [] for student_id in student_ids}
+    for item in roadmaps:
+        roadmap_by_student[item.user_id].append(item)
+
+    pending = db.scalars(
+        select(Evidence)
+        .where(Evidence.user_id.in_(student_ids), Evidence.status == "pending")
+        .order_by(Evidence.created_at, Evidence.id)
+        .options(joinedload(Evidence.user), joinedload(Evidence.item))
+    ).all()
+    pending_by_student: dict[int, list[Evidence]] = {student_id: [] for student_id in student_ids}
+    for evidence in pending:
+        pending_by_student[evidence.user_id].append(evidence)
+
+    role_ids = {student.target_role_id for student in students if student.target_role_id}
+    roles = db.scalars(select(CareerRole).where(CareerRole.id.in_(role_ids))).all() if role_ids else []
+    role_names = {role.id: role.name for role in roles}
+
+    progress_report = []
+    for student in students:
+        roadmap = roadmap_by_student[student.id]
+        total = len(roadmap)
+        completed = sum(item.status == "completed" for item in roadmap)
+        in_progress = sum(item.status == "in_progress" for item in roadmap)
+        not_started = sum(item.status == "not_started" for item in roadmap)
+
+        progress_report.append({
+            "student_id": student.id,
+            "student_name": student.name,
+            "email": student.email,
+            "target_role": role_names.get(student.target_role_id),
+            "total_milestones": total,
+            "completed_milestones": completed,
+            "in_progress_milestones": in_progress,
+            "not_started_milestones": not_started,
+            "completion_percentage": round((completed / total) * 100) if total else 0,
+            "milestones": [
+                {
+                    "id": item.id,
+                    "title": item.title,
+                    "skill": item.skill.name,
+                    "status": item.status,
+                    "order": item.order,
+                }
+                for item in roadmap
+            ],
+            "pending_evidence": len(pending_by_student[student.id]),
+            "pending_reviews": [evidence_json(evidence) for evidence in pending_by_student[student.id]],
+        })
+
+    return progress_report
+
 
 
 @app.patch("/api/mentor/reviews/{evidence_id}")

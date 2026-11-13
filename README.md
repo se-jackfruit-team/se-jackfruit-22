@@ -48,6 +48,9 @@ $env:ADMIN_PASSWORD = "local-admin-password"
 python -m uvicorn app.main:app --reload
 ```
 
+- Email: pathfinder-mentor-demo@example.com
+- Password: E9L7-j3m-DcCvM3nARu_hlcL
+
 Student accounts are created from the sign-up screen. For a quick mentor/admin demo, open a private browser window for each account, or sign out before logging in as another role.
 
 ### 2. Start the web app
