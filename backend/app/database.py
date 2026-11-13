@@ -26,10 +26,23 @@ def get_db():
 def upgrade_schema():
     """Apply small, idempotent schema additions for existing local databases."""
     inspector = inspect(engine)
-    if "roadmap_items" not in inspector.get_table_names():
-        return
-    columns = {column["name"] for column in inspector.get_columns("roadmap_items")}
-    if "due_at" not in columns:
-        column_type = DateTime(timezone=True).compile(dialect=engine.dialect)
+    tables = set(inspector.get_table_names())
+    if "roadmap_items" in tables:
+        columns = {column["name"] for column in inspector.get_columns("roadmap_items")}
+        if "due_at" not in columns:
+            column_type = DateTime(timezone=True).compile(dialect=engine.dialect)
+            with engine.begin() as connection:
+                connection.execute(text(f"ALTER TABLE roadmap_items ADD COLUMN due_at {column_type}"))
+
+    if "evidence" in tables:
+        columns = {column["name"] for column in inspector.get_columns("evidence")}
+        additions = {
+            "file_key": "VARCHAR(80)",
+            "original_filename": "VARCHAR(160)",
+            "media_type": "VARCHAR(100)",
+            "file_size": "INTEGER",
+        }
         with engine.begin() as connection:
-            connection.execute(text(f"ALTER TABLE roadmap_items ADD COLUMN due_at {column_type}"))
+            for name, column_type in additions.items():
+                if name not in columns:
+                    connection.execute(text(f"ALTER TABLE evidence ADD COLUMN {name} {column_type}"))

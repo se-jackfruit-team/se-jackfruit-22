@@ -1,15 +1,21 @@
 import os
 import json
 import asyncio
+import re
 import urllib.error
 import urllib.request
+import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import bcrypt
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
+from starlette.datastructures import UploadFile
+from pydantic import ValidationError
 
 from .auth import current_user, issue_token, require_role
 from .database import Base, SessionLocal, engine, get_db, upgrade_schema
@@ -20,6 +26,59 @@ from .seed import CATALOG, seed_catalog
 
 Base.metadata.create_all(bind=engine)
 upgrade_schema()
+
+MAX_EVIDENCE_FILE_BYTES = 10 * 1024 * 1024
+EVIDENCE_FILE_TYPES = {
+    ".pdf": ("application/pdf", lambda header: header.startswith(b"%PDF-")),
+    ".png": ("image/png", lambda header: header.startswith(b"\x89PNG\r\n\x1a\n")),
+    ".jpg": ("image/jpeg", lambda header: header.startswith(b"\xff\xd8\xff")),
+    ".jpeg": ("image/jpeg", lambda header: header.startswith(b"\xff\xd8\xff")),
+}
+
+
+class UploadBodyTooLarge(Exception):
+    pass
+
+
+class EvidenceUploadSizeLimitMiddleware:
+    """Limit the full multipart request before Starlette parses/spools files."""
+
+    def __init__(self, app, max_bytes: int):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope.get("path") != "/api/evidence/upload" or scope.get("method") != "POST":
+            await self.app(scope, receive, send)
+            return
+
+        headers = dict(scope.get("headers", []))
+        content_length = headers.get(b"content-length")
+        if content_length:
+            try:
+                if int(content_length) > self.max_bytes:
+                    response = JSONResponse(status_code=413, content={"detail": "Evidence upload request is too large"})
+                    await response(scope, receive, send)
+                    return
+            except ValueError:
+                pass
+
+        received = 0
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > self.max_bytes:
+                    raise UploadBodyTooLarge
+            return message
+
+        try:
+            await self.app(scope, limited_receive, send)
+        except UploadBodyTooLarge:
+            response = JSONResponse(status_code=413, content={"detail": "Evidence upload request is too large"})
+            await response(scope, receive, send)
 with SessionLocal() as startup_db:
     seed_catalog(startup_db)
     for role in ("mentor", "admin"):
@@ -44,6 +103,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Upskill Path API", version="1.0.0", lifespan=lifespan)
+app.add_middleware(EvidenceUploadSizeLimitMiddleware, max_bytes=MAX_EVIDENCE_FILE_BYTES + 128 * 1024)
 origins = os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",")
 app.add_middleware(
     CORSMiddleware,
@@ -562,16 +622,180 @@ def submit_evidence(data: EvidenceIn, db: Session = Depends(get_db), user: User 
     item = db.scalar(select(RoadmapItem).where(RoadmapItem.id == data.item_id, RoadmapItem.user_id == user.id))
     if not item:
         raise HTTPException(404, "Roadmap item not found")
-    evidence = Evidence(user_id=user.id, item_id=item.id, url=str(data.url), note=data.note)
+    return save_evidence(db, user, item, url=str(data.url), note=data.note)
+
+
+def evidence_storage_dir() -> Path:
+    configured = os.getenv("EVIDENCE_STORAGE_DIR")
+    directory = Path(configured).expanduser() if configured else Path(__file__).resolve().parent.parent / "uploads" / "evidence"
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        directory.chmod(0o700)
+    except OSError:
+        pass
+    return directory.resolve()
+
+
+def safe_display_filename(filename: str | None, extension: str) -> str:
+    basename = Path((filename or "").replace("\\", "/")).name
+    cleaned = "".join(char for char in basename if char.isascii() and (char.isalnum() or char in " ._-"))
+    cleaned = cleaned.strip(" .")[:150]
+    return cleaned or f"completion-evidence{extension}"
+
+
+async def store_evidence_file(upload: UploadFile) -> dict:
+    display_name = safe_display_filename(upload.filename, Path(upload.filename or "").suffix.lower())
+    extension = Path(display_name).suffix.lower()
+    expected = EVIDENCE_FILE_TYPES.get(extension)
+    if not expected:
+        raise HTTPException(415, "Upload a PDF, PNG, or JPEG file")
+
+    media_type, signature_check = expected
+    claimed_type = (upload.content_type or "").split(";", 1)[0].strip().lower()
+    if claimed_type and claimed_type not in {media_type, "application/octet-stream"}:
+        raise HTTPException(415, "File type does not match its extension")
+
+    directory = evidence_storage_dir()
+    key = f"{uuid.uuid4().hex}{extension}"
+    temporary_path = directory / f".{uuid.uuid4().hex}.upload"
+    stored_path = directory / key
+    size = 0
+    header = bytearray()
+    try:
+        with temporary_path.open("xb") as destination:
+            while chunk := await upload.read(64 * 1024):
+                size += len(chunk)
+                if size > MAX_EVIDENCE_FILE_BYTES:
+                    raise HTTPException(413, "Evidence files must be 10 MB or smaller")
+                if len(header) < 1024:
+                    header.extend(chunk[:1024 - len(header)])
+                destination.write(chunk)
+
+        if not size:
+            raise HTTPException(400, "The uploaded file is empty")
+        if not signature_check(bytes(header)):
+            raise HTTPException(415, "File contents do not match an allowed file type")
+
+        os.replace(temporary_path, stored_path)
+        try:
+            stored_path.chmod(0o600)
+        except OSError:
+            pass
+        return {
+            "file_key": key,
+            "original_filename": display_name,
+            "media_type": media_type,
+            "file_size": size,
+            "stored_path": stored_path,
+        }
+    except Exception:
+        temporary_path.unlink(missing_ok=True)
+        raise
+    finally:
+        await upload.close()
+
+
+def save_evidence(db: Session, user: User, item: RoadmapItem, *, url: str | None, note: str, file_data: dict | None = None):
+    evidence = Evidence(
+        user_id=user.id,
+        item_id=item.id,
+        url=url or "",
+        note=note,
+        file_key=file_data["file_key"] if file_data else None,
+        original_filename=file_data["original_filename"] if file_data else None,
+        media_type=file_data["media_type"] if file_data else None,
+        file_size=file_data["file_size"] if file_data else None,
+    )
     item.status = "in_progress"
     db.add(evidence)
-    db.commit()
-    db.refresh(evidence)
+    try:
+        db.commit()
+        db.refresh(evidence)
+    except Exception:
+        db.rollback()
+        if file_data:
+            file_data["stored_path"].unlink(missing_ok=True)
+        raise
     return evidence_json(evidence)
 
 
+@app.post("/api/evidence/upload", status_code=201)
+async def upload_evidence(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_role("student")),
+):
+    async with request.form(max_files=1, max_fields=3, max_part_size=2048) as form:
+        try:
+            item_id = int(form.get("item_id", ""))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(422, "A valid roadmap item_id is required") from exc
+        note = form.get("note", "")
+        url = form.get("url")
+        file = form.get("file")
+        if not isinstance(note, str) or len(note) > 1000:
+            raise HTTPException(422, "Evidence notes must be 1000 characters or fewer")
+        if not isinstance(file, UploadFile):
+            raise HTTPException(422, "Choose one evidence file to upload")
+
+        return await _save_uploaded_evidence(db, user, item_id, note, url, file)
+
+
+async def _save_uploaded_evidence(db: Session, user: User, item_id: int, note: str, url: str | None, file: UploadFile):
+    item = db.scalar(select(RoadmapItem).where(RoadmapItem.id == item_id, RoadmapItem.user_id == user.id))
+    if not item:
+        raise HTTPException(404, "Roadmap item not found")
+    evidence_url = None
+    if url and url.strip():
+        try:
+            evidence_url = str(EvidenceIn(item_id=item_id, url=url.strip(), note=note).url)
+        except ValidationError as exc:
+            raise HTTPException(422, "Enter a valid HTTP or HTTPS evidence URL") from exc
+
+    file_data = await store_evidence_file(file)
+    return save_evidence(db, user, item, url=evidence_url, note=note, file_data=file_data)
+
+
 def evidence_json(evidence: Evidence):
-    return {"id": evidence.id, "student": evidence.user.name, "item_id": evidence.item_id, "title": evidence.item.title, "url": evidence.url, "note": evidence.note, "status": evidence.status, "reviewer_note": evidence.reviewer_note}
+    return {
+        "id": evidence.id,
+        "student": evidence.user.name,
+        "item_id": evidence.item_id,
+        "title": evidence.item.title,
+        "url": evidence.url or None,
+        "file_url": f"/evidence/{evidence.id}/file" if evidence.file_key else None,
+        "original_filename": evidence.original_filename,
+        "media_type": evidence.media_type,
+        "file_size": evidence.file_size,
+        "note": evidence.note,
+        "status": evidence.status,
+        "reviewer_note": evidence.reviewer_note,
+    }
+
+
+@app.get("/api/evidence/{evidence_id}/file")
+def download_evidence_file(
+    evidence_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(current_user),
+):
+    evidence = db.get(Evidence, evidence_id)
+    if not evidence or not evidence.file_key:
+        raise HTTPException(404, "Evidence file not found")
+    if evidence.user_id != user.id and user.role not in {"mentor", "admin"}:
+        raise HTTPException(404, "Evidence file not found")
+    if not re.fullmatch(r"[a-f0-9]{32}\.(?:pdf|png|jpg|jpeg)", evidence.file_key):
+        raise HTTPException(404, "Evidence file not found")
+
+    path = evidence_storage_dir() / evidence.file_key
+    if not path.is_file():
+        raise HTTPException(404, "Evidence file not found")
+    return FileResponse(
+        path,
+        media_type=evidence.media_type or "application/octet-stream",
+        filename=evidence.original_filename or "completion-evidence",
+        headers={"X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"},
+    )
 
 
 @app.get("/api/evidence/mine")

@@ -63,6 +63,7 @@ def test_student_profile_gap_roadmap_progress_and_evidence():
     submitted = client.post("/api/evidence", headers=headers, json={"item_id": item["id"], "url": "https://example.com/project", "note": "Project link"})
     assert submitted.status_code == 201
     assert submitted.json()["status"] == "pending"
+    assert submitted.json()["file_url"] is None
     assert len(client.get("/api/evidence/mine", headers=headers).json()) == 1
 
 
@@ -102,6 +103,100 @@ def test_mentor_can_review_and_approval_completes_milestone():
     result = client.patch(f"/api/mentor/reviews/{evidence['id']}", headers=mentor_headers, json={"status": "approved"})
     assert result.status_code == 200 and result.json()["status"] == "approved"
     assert client.get("/api/roadmap", headers=student_headers).json()[0]["status"] == "completed"
+
+
+def test_student_can_upload_and_mentor_can_review_and_download_evidence_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("EVIDENCE_STORAGE_DIR", str(tmp_path))
+    student_token = register("file-evidence-student@example.com")
+    student_headers = {"Authorization": f"Bearer {student_token}"}
+    catalog = client.get("/api/catalog", headers=student_headers).json()
+    client.put("/api/target", headers=student_headers, json={"role_id": catalog["roles"][0]["id"]})
+    item = client.post("/api/roadmap/generate", headers=student_headers).json()[0]
+
+    uploaded = client.post(
+        "/api/evidence/upload",
+        headers=student_headers,
+        data={"item_id": str(item["id"]), "note": "My PDF project proof"},
+        files={"file": ("../../project-proof.pdf", b"%PDF-1.7\nvalid test PDF content", "application/pdf")},
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    evidence = uploaded.json()
+    assert evidence["url"] is None
+    assert evidence["status"] == "pending"
+    assert evidence["original_filename"] == "project-proof.pdf"
+    assert evidence["media_type"] == "application/pdf"
+    assert evidence["file_size"] == len(b"%PDF-1.7\nvalid test PDF content")
+    assert evidence["file_url"] == f"/evidence/{evidence['id']}/file"
+    assert "file_key" not in evidence and "stored_path" not in evidence
+
+    stored_files = [path for path in tmp_path.iterdir() if path.is_file()]
+    assert len(stored_files) == 1
+    assert stored_files[0].name != "project-proof.pdf"
+    assert stored_files[0].read_bytes() == b"%PDF-1.7\nvalid test PDF content"
+    assert client.get("/api/evidence/mine", headers=student_headers).json()[0]["file_url"] == evidence["file_url"]
+
+    downloaded = client.get(f"/api{evidence['file_url']}", headers=student_headers)
+    assert downloaded.status_code == 200
+    assert downloaded.content == b"%PDF-1.7\nvalid test PDF content"
+    assert downloaded.headers["x-content-type-options"] == "nosniff"
+    assert "attachment" in downloaded.headers["content-disposition"]
+
+    other_student = register("other-file-evidence-student@example.com")
+    other_headers = {"Authorization": f"Bearer {other_student}"}
+    assert client.get(f"/api{evidence['file_url']}", headers=other_headers).status_code == 404
+    cannot_submit_for_other_student = client.post(
+        "/api/evidence/upload", headers=other_headers, data={"item_id": str(item["id"])},
+        files={"file": ("proof.pdf", b"%PDF-1.4\nproof", "application/pdf")},
+    )
+    assert cannot_submit_for_other_student.status_code == 404
+
+    with SessionLocal() as db:
+        mentor = User(name="File Reviewer", email="file-reviewer@example.com", role="mentor", password_hash="unused")
+        db.add(mentor)
+        db.commit()
+        db.refresh(mentor)
+        from app.auth import issue_token
+        mentor_headers = {"Authorization": f"Bearer {issue_token(mentor)}"}
+
+    queue_item = next(item for item in client.get("/api/mentor/reviews", headers=mentor_headers).json() if item["id"] == evidence["id"])
+    assert queue_item["file_url"] == evidence["file_url"]
+    assert client.get(f"/api{evidence['file_url']}", headers=mentor_headers).status_code == 200
+    mentor_upload = client.post(
+        "/api/evidence/upload", headers=mentor_headers, data={"item_id": str(item["id"])},
+        files={"file": ("proof.pdf", b"%PDF-1.4\nproof", "application/pdf")},
+    )
+    assert mentor_upload.status_code == 403
+    reviewed = client.patch(f"/api/mentor/reviews/{evidence['id']}", headers=mentor_headers, json={"status": "approved"})
+    assert reviewed.status_code == 200 and reviewed.json()["status"] == "approved"
+
+
+def test_evidence_file_upload_rejects_unsafe_type_spoofed_content_and_oversize(tmp_path, monkeypatch):
+    monkeypatch.setenv("EVIDENCE_STORAGE_DIR", str(tmp_path))
+    token = register("unsafe-file-evidence@example.com")
+    headers = {"Authorization": f"Bearer {token}"}
+    catalog = client.get("/api/catalog", headers=headers).json()
+    client.put("/api/target", headers=headers, json={"role_id": catalog["roles"][0]["id"]})
+    item = client.post("/api/roadmap/generate", headers=headers).json()[0]
+
+    unsupported = client.post(
+        "/api/evidence/upload", headers=headers, data={"item_id": str(item["id"])},
+        files={"file": ("script.exe", b"MZ executable", "application/octet-stream")},
+    )
+    assert unsupported.status_code == 415
+
+    spoofed = client.post(
+        "/api/evidence/upload", headers=headers, data={"item_id": str(item["id"])},
+        files={"file": ("proof.pdf", b"<script>alert(1)</script>", "application/pdf")},
+    )
+    assert spoofed.status_code == 415
+
+    oversized_content = b"\x89PNG\r\n\x1a\n" + b"x" * (10 * 1024 * 1024)
+    oversized = client.post(
+        "/api/evidence/upload", headers=headers, data={"item_id": str(item["id"])},
+        files={"file": ("large.png", oversized_content, "image/png")},
+    )
+    assert oversized.status_code == 413
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_duplicate_registration_and_invalid_progress_are_rejected():

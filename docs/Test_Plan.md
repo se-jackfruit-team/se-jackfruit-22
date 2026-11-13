@@ -60,7 +60,7 @@ Each use case has at least eight test cases below. The expected results describe
 
 ### 2.2 Out of scope for execution against current code
 
-The following SRS behavior is absent and cannot be verified as implemented: GitHub import (REQ-2), evidence-derived skill mapping (part of REQ-3), roadmap sizing against weekly hours (part of REQ-5), not_interested status (part of REQ-6), file upload and automatic verification (part of REQ-7), periodic/automatic resequencing (REQ-8), assigned-mentor access and skill-list management (part of REQ-10). Email delivery for alerts is optional and requires SMTP configuration.
+The following SRS behavior is absent and cannot be verified as implemented: GitHub import (REQ-2), evidence-derived skill mapping (part of REQ-3), roadmap sizing against weekly hours (part of REQ-5), not_interested status (part of REQ-6), automatic verification (part of REQ-7), periodic/automatic resequencing (REQ-8), assigned-mentor access and skill-list management (part of REQ-10). Email delivery for alerts is optional and requires SMTP configuration.
 
 ## 3. Test environment and tools
 
@@ -202,6 +202,10 @@ All cases below are planned and unexecuted. Actual Result and Pass/Fail are inte
 | TC-41 | **Preconditions:** Mentor token; evidence is pending<br>**Steps:** PATCH review with approval<br>**Test data:** status approved; reviewer note | HTTP 200; evidence approved; roadmap item completed and skill estimate adjusted |  |  |
 | TC-42 | **Preconditions:** Mentor token; evidence is pending and item in progress<br>**Steps:** PATCH review with rejection<br>**Test data:** status rejected; reviewer note | HTTP 200; evidence rejected; item returns to not_started as implemented |  |  |
 | TC-43 | **Preconditions:** Mentor token; pending evidence exists<br>**Steps:** PATCH review with invalid status<br>**Test data:** status pending | HTTP 422 review status validation response |  |  |
+| TC-68 | **Preconditions:** Student token; own roadmap item exists<br>**Steps:** POST multipart evidence with PDF file and note<br>**Test data:** Valid PDF signature, filename, and item id | HTTP 201; evidence is pending, stored under a generated name, and listed for the student and mentor |  |  |
+| TC-69 | **Preconditions:** Student token; own roadmap item exists<br>**Steps:** Upload an executable extension or mismatched file contents<br>**Test data:** .exe file or HTML named .pdf | HTTP 415; file is rejected and no stored upload remains |  |  |
+| TC-70 | **Preconditions:** Student token; own roadmap item exists<br>**Steps:** Upload a file larger than 10 MB<br>**Test data:** 10 MB + 1 byte | HTTP 413; file is rejected and no stored upload remains |  |  |
+| TC-71 | **Preconditions:** File evidence submitted by one student<br>**Steps:** Student owner and mentor download it; another student attempts download; mentor approves it<br>**Test data:** Valid evidence id and tokens | Owner/mentor downloads succeed, other student gets HTTP 404, and normal approval completes the milestone |  |  |
 
 ### UC-06: Admin views and creates career roles (REQ-10 partial)
 
@@ -251,7 +255,7 @@ The test IDs below are planned coverage. “Not implemented” means the require
 | REQ-4 | Select target role and ranked gap report | TC-18 to TC-25 | Implemented with deterministic scoring |
 | REQ-5 | Ordered resources/projects/certifications paced by weekly time budget | TC-26 to TC-28 | Partially implemented: ordering/content exist; time budgeting does not |
 | REQ-6 | Explain rationale and allow completion/in-progress/not-interested | TC-29 to TC-30 | Partially implemented: rationale and three states; not_interested absent |
-| REQ-7 | Upload/link proof and automatic/mentor verification | TC-34 to TC-43 | Partially implemented: URL/note and manual mentor/admin review |
+| REQ-7 | Upload/link proof and automatic/mentor verification | TC-34 to TC-43, TC-68 to TC-71 | Partially implemented: URL or PDF/PNG/JPEG file (10 MB max) and manual mentor/admin review; automatic verification is absent |
 | REQ-8 | Periodic recalculation and resequencing | TC-31 | Partially implemented: score changes on completion; no periodic/automatic roadmap update |
 | REQ-9 | Reminders and milestone alerts | TC-60 to TC-67 | Implemented in-app with optional SMTP email delivery |
 | REQ-10 | Assigned mentor review; admin catalog and skill list | TC-40 to TC-59 | Partially implemented: shared queue, role catalog creation, and admin account-role management; no assignment or standalone skill-management UI |
