@@ -1,7 +1,7 @@
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .models import CareerRole, RoleSkill, Skill
+from .models import CareerRole, LearningResource, RoleSkill, Skill
 
 
 CATALOG = {
@@ -36,4 +36,22 @@ def seed_catalog(db: Session):
             link = db.scalar(select(RoleSkill).where(RoleSkill.role_id == role.id, RoleSkill.skill_id == skill.id))
             if not link:
                 db.add(RoleSkill(role_id=role.id, skill_id=skill.id, required_score=score))
+    resources = [
+        ("Python Tutorial", "Official introduction to Python syntax and core concepts.", "Python", "https://docs.python.org/3/tutorial/", "Tutorial", "Beginner"),
+        ("JavaScript Guide", "A practical guide to the JavaScript language.", "JavaScript", "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Guide", "Tutorial", "Beginner"),
+        ("HTML and CSS Fundamentals", "Learn the foundations of web markup and styling.", "HTML & CSS", "https://developer.mozilla.org/en-US/docs/Learn_web_development/Core/Styling_basics", "Tutorial", "Beginner"),
+        ("SQLBolt Lessons", "Interactive lessons for learning SQL queries.", "SQL", "https://sqlbolt.com/", "Course", "Beginner"),
+        ("Python for Beginners", "A beginner-friendly video introduction to Python programming.", "Python", "https://www.youtube.com/watch?v=rfscVS0vtbw", "Video", "Beginner"),
+        ("React Learn", "Official React learning materials and interactive examples.", "React", "https://react.dev/learn", "Course", "Beginner"),
+        ("Git Tutorial", "Learn the core Git workflow from the official documentation.", "Git", "https://git-scm.com/docs/gittutorial", "Tutorial", "Beginner"),
+        ("FastAPI Tutorial", "Build APIs with request validation and database integration.", "APIs", "https://fastapi.tiangolo.com/tutorial/", "Tutorial", "Intermediate"),
+        ("Statistics and Probability", "Review statistics concepts with guided lessons.", "Statistics", "https://www.khanacademy.org/math/statistics-probability", "Course", "Beginner"),
+        ("Matplotlib Tutorials", "Create charts and visualizations with Matplotlib.", "Data Visualisation", "https://matplotlib.org/stable/tutorials/", "Tutorial", "Beginner"),
+        ("Machine Learning with Python", "Scikit-learn documentation tutorials for machine learning.", "Machine Learning", "https://scikit-learn.org/stable/tutorial/", "Tutorial", "Intermediate"),
+        ("PCEP Certification", "Entry-level Python certification information and preparation.", "Python", "https://pythoninstitute.org/pcep", "Certification", "Beginner"),
+    ]
+    for title, description, skill_name, url, resource_type, difficulty in resources:
+        skill = db.scalar(select(Skill).where(Skill.name == skill_name))
+        if skill and not db.scalar(select(LearningResource).where(LearningResource.title == title)):
+            db.add(LearningResource(title=title, description=description, skill_id=skill.id, url=url, resource_type=resource_type, difficulty=difficulty))
     db.commit()

@@ -28,6 +28,18 @@ class Skill(Base):
     name: Mapped[str] = mapped_column(String(80), unique=True)
 
 
+class LearningResource(Base):
+    __tablename__ = "learning_resources"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    title: Mapped[str] = mapped_column(String(160))
+    description: Mapped[str] = mapped_column(Text, default="")
+    skill_id: Mapped[int] = mapped_column(ForeignKey("skills.id"))
+    url: Mapped[str] = mapped_column(String(1000))
+    resource_type: Mapped[str] = mapped_column(String(20))
+    difficulty: Mapped[str] = mapped_column(String(20))
+    skill: Mapped[Skill] = relationship()
+
+
 class RoleSkill(Base):
     __tablename__ = "role_skills"
     id: Mapped[int] = mapped_column(primary_key=True)
@@ -64,6 +76,12 @@ class StudentExperience(Base):
     details: Mapped[str] = mapped_column(Text, default="")
     skills: Mapped[str] = mapped_column(Text, default="")
     performance_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+
+class GitHubConnection(Base):
+    __tablename__ = "github_connections"
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    username: Mapped[str] = mapped_column(String(39))
 
 
 class RoadmapItem(Base):

@@ -11,8 +11,10 @@ from sqlalchemy.orm import Session, joinedload
 
 from .auth import current_user, issue_token, require_role
 from .database import Base, SessionLocal, engine, get_db
-from .models import CareerRole, Evidence, RoleSkill, RoadmapItem, Skill, StudentExperience, User, UserSkill
-from .schemas import EvidenceIn, LoginIn, ProfileIn, RegisterIn, ReviewIn, RoleIn, StatusIn, TargetIn
+from .models import CareerRole, Evidence, LearningResource, RoleSkill, RoadmapItem, Skill, StudentExperience, User, UserSkill
+from .schemas import EvidenceIn, LearningResourceIn, LoginIn, ProfileIn, RegisterIn, ReviewIn, RoleIn, StatusIn, TargetIn
+from .models import CareerRole, Evidence, GitHubConnection, RoleSkill, RoadmapItem, Skill, StudentExperience, User, UserSkill
+from .schemas import EvidenceIn, LoginIn, ProfileIn, RegisterIn, ReviewIn, RoleIn, StatusIn, TargetIn, UserRoleIn
 from .seed import CATALOG, seed_catalog
 
 Base.metadata.create_all(bind=engine)
@@ -80,15 +82,88 @@ def catalog(db: Session = Depends(get_db)):
     return {"skills": [{"id": s.id, "name": s.name} for s in skills], "roles": [{"id": r.id, "name": r.name, "description": r.description, "skills": [{"name": link.skill.name, "required_score": link.required_score} for link in db.scalars(select(RoleSkill).where(RoleSkill.role_id == r.id)).all()]} for r in roles]}
 
 
+def learning_resource_json(resource: LearningResource):
+    return {"id": resource.id, "title": resource.title, "description": resource.description, "skill_id": resource.skill_id, "skill": resource.skill.name, "url": resource.url, "resource_type": resource.resource_type, "difficulty": resource.difficulty}
+
+
+@app.get("/api/learning-resources")
+def list_learning_resources(skill_id: int | None = None, resource_type: str | None = None, db: Session = Depends(get_db)):
+    query = select(LearningResource).order_by(LearningResource.title)
+    if skill_id is not None:
+        query = query.where(LearningResource.skill_id == skill_id)
+    if resource_type is not None:
+        if resource_type not in {"Course", "Tutorial", "Video", "Certification"}:
+            raise HTTPException(422, "Unsupported resource type")
+        query = query.where(LearningResource.resource_type == resource_type)
+    return [learning_resource_json(item) for item in db.scalars(query).all()]
+
+
+@app.get("/api/learning-resources/{resource_id}")
+def get_learning_resource(resource_id: int, db: Session = Depends(get_db)):
+    resource = db.get(LearningResource, resource_id)
+    if not resource:
+        raise HTTPException(404, "Learning resource not found")
+    return learning_resource_json(resource)
+
+
+def save_learning_resource(resource: LearningResource, data: LearningResourceIn, db: Session):
+    if not db.get(Skill, data.skill_id):
+        raise HTTPException(422, "Related skill not found")
+    resource.title = data.title.strip()
+    resource.description = data.description.strip()
+    resource.skill_id = data.skill_id
+    resource.url = str(data.url)
+    resource.resource_type = data.resource_type
+    resource.difficulty = data.difficulty
+
+
+@app.post("/api/learning-resources", status_code=201)
+def create_learning_resource(data: LearningResourceIn, db: Session = Depends(get_db), user: User = Depends(require_role("admin"))):
+    resource = LearningResource()
+    save_learning_resource(resource, data, db)
+    db.add(resource)
+    db.commit()
+    db.refresh(resource)
+    return learning_resource_json(resource)
+
+
+@app.put("/api/learning-resources/{resource_id}")
+def update_learning_resource(resource_id: int, data: LearningResourceIn, db: Session = Depends(get_db), user: User = Depends(require_role("admin"))):
+    resource = db.get(LearningResource, resource_id)
+    if not resource:
+        raise HTTPException(404, "Learning resource not found")
+    save_learning_resource(resource, data, db)
+    db.commit()
+    db.refresh(resource)
+    return learning_resource_json(resource)
+
+
+@app.delete("/api/learning-resources/{resource_id}")
+def delete_learning_resource(resource_id: int, db: Session = Depends(get_db), user: User = Depends(require_role("admin"))):
+    resource = db.get(LearningResource, resource_id)
+    if not resource:
+        raise HTTPException(404, "Learning resource not found")
+    db.delete(resource)
+    db.commit()
+    return {"deleted": True}
+
+
 @app.get("/api/profile")
 def get_profile(db: Session = Depends(get_db), user: User = Depends(require_role("student", "mentor", "admin"))):
     values = db.scalars(select(UserSkill).where(UserSkill.user_id == user.id)).all()
     experiences = db.scalars(select(StudentExperience).where(StudentExperience.user_id == user.id).order_by(StudentExperience.id)).all()
-    return {**user_json(user), "skills": [{"skill_id": x.skill_id, "name": x.skill.name, "score": x.score} for x in values], "courses": [experience_json(x) for x in experiences if x.kind == "course"], "projects": [experience_json(x) for x in experiences if x.kind == "project"]}
+    connection = db.get(GitHubConnection, user.id)
+    imported = [x for x in experiences if x.kind == "project" and x.details.startswith("[GitHub import]")]
+    return {**user_json(user), "github_username": connection.username if connection else None, "skills": [{"skill_id": x.skill_id, "name": x.skill.name, "score": x.score} for x in values], "courses": [experience_json(x) for x in experiences if x.kind == "course"], "projects": [experience_json(x) for x in experiences if x.kind == "project" and not x.details.startswith("[GitHub import]")], "github_projects": [github_experience_json(x) for x in imported]}
 
 
 def experience_json(item: StudentExperience):
     return {"id": item.id, "title": item.title, "details": item.details, "skills": [x for x in item.skills.split("|") if x], "performance_score": item.performance_score}
+
+
+def github_experience_json(item: StudentExperience):
+    description, _, url = item.details.removeprefix("[GitHub import] ").rpartition(" | ")
+    return {"id": item.id, "title": item.title, "details": description, "url": url, "skills": [x for x in item.skills.split("|") if x]}
 
 
 @app.put("/api/profile")
@@ -108,12 +183,81 @@ def save_profile(data: ProfileIn, db: Session = Depends(get_db), user: User = De
             db.add(UserSkill(user_id=user.id, skill_id=item.skill_id, score=item.score))
     for stale in existing.values():
         db.delete(stale)
-    db.query(StudentExperience).filter(StudentExperience.user_id == user.id).delete()
+    db.query(StudentExperience).filter(StudentExperience.user_id == user.id, ~StudentExperience.details.startswith("[GitHub import]")).delete()
     for kind, rows in (("course", data.courses), ("project", data.projects)):
         for row in rows:
             db.add(StudentExperience(user_id=user.id, kind=kind, title=row.title.strip(), details=row.details.strip(), skills="|".join(dict.fromkeys(s.strip() for s in row.skills if s.strip())), performance_score=row.performance_score))
     db.commit()
+    if user.target_role_id:
+        resequence_roadmap(db, user)
     return {"saved": True}
+
+
+@app.put("/api/profile/github")
+def import_github(data: dict, db: Session = Depends(get_db), user: User = Depends(require_role("student"))):
+    """Import public GitHub repositories and language evidence with read-only API calls."""
+    username = str(data.get("username", "")).strip()
+    if not username or len(username) > 39 or not all(c.isalnum() or c == "-" for c in username) or username.startswith("-") or username.endswith("-"):
+        raise HTTPException(422, "Enter a valid GitHub username")
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "Pathfinder-Student-Skills"}
+    try:
+        profile_request = urllib.request.Request(f"https://api.github.com/users/{username}", headers=headers)
+        with urllib.request.urlopen(profile_request, timeout=8) as response:
+            account = json.loads(response.read())
+        if account.get("type") != "User":
+            raise HTTPException(422, "That GitHub account is not a user account")
+        repos_request = urllib.request.Request(f"https://api.github.com/users/{account['login']}/repos?per_page=100&sort=updated", headers=headers)
+        with urllib.request.urlopen(repos_request, timeout=12) as response:
+            repos = json.loads(response.read())
+        if not isinstance(repos, list):
+            raise HTTPException(503, "GitHub returned an unexpected repository response")
+    except HTTPException:
+        raise
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise HTTPException(404, "GitHub account was not found")
+        raise HTTPException(503, "GitHub is unavailable or has limited API requests. You can still edit your profile manually.")
+    except (urllib.error.URLError, TimeoutError, ValueError, KeyError, TypeError):
+        raise HTTPException(503, "GitHub is unavailable. You can still edit your profile manually.")
+
+    connection = db.get(GitHubConnection, user.id)
+    if connection:
+        connection.username = account["login"]
+    else:
+        db.add(GitHubConnection(user_id=user.id, username=account["login"]))
+    db.query(StudentExperience).filter(StudentExperience.user_id == user.id, StudentExperience.details.startswith("[GitHub import]")).delete()
+
+    imported = []
+    languages = set()
+    for repo in repos[:30]:
+        if repo.get("fork") or repo.get("private") or not repo.get("html_url"):
+            continue
+        repo_languages = {repo["language"]} if repo.get("language") else set()
+        language_url = repo.get("languages_url")
+        if language_url:
+            try:
+                language_request = urllib.request.Request(language_url, headers=headers)
+                with urllib.request.urlopen(language_request, timeout=5) as response:
+                    repo_languages.update(json.loads(response.read()).keys())
+            except (urllib.error.URLError, TimeoutError, ValueError):
+                pass
+        languages.update(repo_languages)
+        tags = [name for name in repo_languages]
+        description = repo.get("description") or "Public GitHub repository"
+        details = f"[GitHub import] {description} | {repo.get('html_url')}"
+        db.add(StudentExperience(user_id=user.id, kind="project", title=repo.get("name", "GitHub repository")[:160], details=details[:2000], skills="|".join(tags)))
+        imported.append(repo)
+    db.commit()
+    return {"username": account["login"], "repositories_imported": len(imported), "languages": sorted(languages)}
+
+
+@app.delete("/api/profile/github", status_code=204)
+def disconnect_github(db: Session = Depends(get_db), user: User = Depends(require_role("student"))):
+    connection = db.get(GitHubConnection, user.id)
+    if connection:
+        db.delete(connection)
+    db.query(StudentExperience).filter(StudentExperience.user_id == user.id, StudentExperience.details.startswith("[GitHub import]")).delete()
+    db.commit()
 
 
 @app.put("/api/target")
@@ -123,6 +267,39 @@ def save_target(data: TargetIn, db: Session = Depends(get_db), user: User = Depe
     user.target_role_id = data.role_id
     db.commit()
     return {"saved": True}
+
+
+def proficiency_score(skill: Skill, declared_scores: dict[int, int], experiences: list[StudentExperience]) -> int:
+    """Score a taxonomy skill from declared proficiency and tagged course/project evidence."""
+    normalized_name = skill.name.strip().casefold()
+    relevant = [
+        experience
+        for experience in experiences
+        if normalized_name in {tag.strip().casefold() for tag in (experience.skills or "").split("|") if tag.strip()}
+    ]
+
+    weighted_total = 0.0
+    available_weight = 0.0
+
+    declared = declared_scores.get(skill.id)
+    if declared is not None:
+        weighted_total += min(100, max(0, declared)) * 0.40
+        available_weight += 0.40
+
+    for kind, weight in (("course", 0.25), ("project", 0.35)):
+        category = [experience for experience in relevant if experience.kind == kind]
+        if not category:
+            continue
+        evidence_scores = [
+            min(100, max(0, experience.performance_score)) if experience.performance_score is not None else 50
+            for experience in category
+        ]
+        weighted_total += (sum(evidence_scores) / len(evidence_scores)) * weight
+        available_weight += weight
+
+    if available_weight == 0:
+        return 0
+    return min(100, max(0, round(weighted_total / available_weight)))
 
 
 @app.get("/api/analysis")
@@ -135,8 +312,8 @@ def analysis(db: Session = Depends(get_db), user: User = Depends(require_role("s
     items = db.scalars(select(RoleSkill).where(RoleSkill.role_id == role.id)).all()
     report = []
     for link in items:
-        current = own.get(link.skill_id, 0)
-        relevant = [e for e in experiences if link.skill.name.lower() in [tag.lower() for tag in e.skills.split("|")]]
+        current = proficiency_score(link.skill, own, experiences)
+        relevant = [e for e in experiences if link.skill.name.strip().casefold() in {tag.strip().casefold() for tag in (e.skills or "").split("|") if tag.strip()}]
         course_count = sum(e.kind == "course" for e in relevant)
         project_count = sum(e.kind == "project" for e in relevant)
         ratings = [e.performance_score for e in relevant if e.performance_score is not None]
@@ -149,23 +326,30 @@ def analysis(db: Session = Depends(get_db), user: User = Depends(require_role("s
     return {"role": {"id": role.id, "name": role.name, "description": role.description}, "match_score": match, "profile_summary": {"courses": sum(e.kind == "course" for e in experiences), "projects": sum(e.kind == "project" for e in experiences)}, "gaps": report}
 
 
-def roadmap_json(item: RoadmapItem):
+def roadmap_json(item: RoadmapItem, db: Session | None = None):
     certification, certification_url = certification_for(item.skill.name)
     engine = item.reason.split(":", 1)[0] if ":" in item.reason else "Adaptive recommender"
-    return {"id": item.id, "skill": item.skill.name, "skill_id": item.skill_id, "title": item.title, "resource_url": item.resource_url, "project": item.project, "reason": item.reason.split(": ", 1)[-1], "status": item.status, "order": item.order, "certification": certification, "certification_url": certification_url, "recommendation_engine": engine}
+    resource = db.scalar(select(LearningResource).where(LearningResource.skill_id == item.skill_id, LearningResource.url == item.resource_url).order_by(LearningResource.id)) if db else None
+    return {"id": item.id, "skill": item.skill.name, "skill_id": item.skill_id, "title": item.title, "resource_url": item.resource_url, "resource_title": resource.title if resource else None, "resource_description": resource.description if resource else None, "resource_type": resource.resource_type if resource else None, "resource_difficulty": resource.difficulty if resource else None, "project": item.project, "reason": item.reason.split(": ", 1)[-1], "status": item.status, "order": item.order, "certification": certification, "certification_url": certification_url, "recommendation_engine": engine}
 
 
 @app.get("/api/roadmap")
 def get_roadmap(db: Session = Depends(get_db), user: User = Depends(require_role("student"))):
-    return [roadmap_json(x) for x in db.scalars(select(RoadmapItem).where(RoadmapItem.user_id == user.id).order_by(RoadmapItem.order)).all()]
+    return [roadmap_json(x, db) for x in db.scalars(select(RoadmapItem).where(RoadmapItem.user_id == user.id).order_by(RoadmapItem.order)).all()]
 
 
 @app.post("/api/roadmap/generate")
 def generate_roadmap(db: Session = Depends(get_db), user: User = Depends(require_role("student"))):
     if not user.target_role_id:
         raise HTTPException(400, "Choose a target role first")
+    resequence_roadmap(db, user)
+    return get_roadmap(db, user)
+
+
+def resequence_roadmap(db: Session, user: User):
+    if not user.target_role_id:
+        return
     analysis_result = analysis(db, user)
-    current = {x.skill_id: x.score for x in db.scalars(select(UserSkill).where(UserSkill.user_id == user.id)).all()}
     existing = {x.skill_id: x for x in db.scalars(select(RoadmapItem).where(RoadmapItem.user_id == user.id)).all()}
     ai_steps, engine = ai_personalize(db, user, analysis_result)
     for index, gap in enumerate(analysis_result["gaps"]):
@@ -176,23 +360,50 @@ def generate_roadmap(db: Session = Depends(get_db), user: User = Depends(require
             continue
         entry = existing.get(skill.id)
         custom = ai_steps.get(skill.id, {})
-        reason = personalized_reason(gap, current.get(skill.id, 0))
+        resource = learning_resource_for(db, skill, gap)
+        resource_url = resource.url if resource else resource_for(skill.name)
+        project = custom.get("project") or project_for(skill.name)
+        reason = personalized_reason(gap, analysis_result["role"]["name"], resource, project)
         if custom.get("reason"):
-            reason = custom["reason"]
+            reason = f"{reason} Additional coaching: {custom['reason']}"
         reason = f"{engine}: {reason}"
         if not entry:
-            entry = RoadmapItem(user_id=user.id, role_id=user.target_role_id, skill_id=skill.id, title=custom.get("title") or f"Build your {skill.name} foundation", resource_url=resource_for(skill.name), project=custom.get("project") or project_for(skill.name), reason=reason, order=index+1)
+            entry = RoadmapItem(user_id=user.id, role_id=user.target_role_id, skill_id=skill.id, title=custom.get("title") or f"Build your {skill.name} foundation", resource_url=resource_url, project=project, reason=reason, order=index+1)
             db.add(entry)
         else:
             if entry.status != "completed":
                 entry.order = index+1
-            entry.role_id = user.target_role_id
-            if entry.status != "completed":
+                entry.role_id = user.target_role_id
                 entry.title = custom.get("title") or entry.title
-                entry.project = custom.get("project") or entry.project
+                entry.resource_url = resource_url
+                entry.project = project
                 entry.reason = reason
     db.commit()
-    return get_roadmap(db, user)
+
+
+def update_skill_score(db: Session, user_id: int, skill_id: int, increase: int):
+    skill_score = db.scalar(select(UserSkill).where(UserSkill.user_id == user_id, UserSkill.skill_id == skill_id))
+    if skill_score:
+        skill_score.score = min(100, skill_score.score + increase)
+    else:
+        db.add(UserSkill(user_id=user_id, skill_id=skill_id, score=increase))
+
+
+def learning_resource_for(db: Session, skill: Skill, gap: dict):
+    """Choose the closest catalog level for this student's demonstrated proficiency."""
+    candidates = db.scalars(select(LearningResource).where(LearningResource.skill_id == skill.id)).all()
+    if not candidates:
+        return None
+    current, remaining_gap = gap["current"], gap["gap"]
+    if current < 35 or remaining_gap >= 40:
+        target = "Beginner"
+    elif current < 70 or remaining_gap >= 20:
+        target = "Intermediate"
+    else:
+        target = "Advanced"
+    levels = {"Beginner": 0, "Intermediate": 1, "Advanced": 2}
+    type_priority = {"Tutorial": 0, "Course": 1, "Video": 2, "Certification": 3}
+    return min(candidates, key=lambda item: (abs(levels.get(item.difficulty, 1) - levels[target]), type_priority.get(item.resource_type, 4), item.title.casefold()))
 
 
 def resource_for(skill: str):
@@ -216,17 +427,27 @@ def certification_for(skill: str):
     return certifications.get(skill, ("Build a portfolio certificate project", "https://github.com/"))
 
 
-def personalized_reason(gap, current):
-    context = []
-    if gap["course_count"]:
-        context.append(f"your profile lists {gap['course_count']} related course(s)")
-    if gap["project_count"]:
-        context.append(f"{gap['project_count']} related project(s)")
-    if gap["performance"] is not None:
-        context.append(f"your related work is rated {gap['performance']}/100")
-    evidence = "; ".join(context) if context else "you have not listed related course or project experience yet"
-    next_step = "Your recent performance suggests revisiting the foundations first." if gap["performance"] is not None and gap["performance"] < 60 else "A hands-on project will help turn study into evidence."
-    return f"Your {gap['skill']} score is {current}/100 and this role asks for {gap['required']}/100. Profile context: {evidence}. {next_step} Recommendations are prioritized by skill gap, experience coverage, and performance."
+def personalized_reason(gap, role_name, resource, project):
+    skill = gap["skill"]
+    resource_name = resource.title if resource else f"the recommended {skill} resource"
+    resource_level = f" ({resource.difficulty.lower()} {resource.resource_type.lower()})" if resource else ""
+    resource_description = resource.description.strip() if resource and resource.description.strip() else f"It gives you focused practice in {skill}."
+    explanation = (
+        f"Your {skill} proficiency is {gap['current']}/100, compared with {gap['required']}/100 required for {role_name}, "
+        f"leaving a gap of {gap['gap']} points. {resource_name}{resource_level} was selected to address that {skill} gap. "
+        f"{resource_description} Applying it builds the {skill} knowledge needed for your {role_name} goal. "
+        f"Your profile lists {gap['course_count']} related course(s) and {gap['project_count']} related project(s)."
+    )
+    performance = gap["performance"]
+    if performance is None:
+        explanation += " There is no rated related work yet, so this recommendation starts from your available proficiency and experience data."
+    elif performance < 60:
+        explanation += f" Your related work is rated {performance}/100, so this resource starts with foundations before you advance."
+    elif performance < 80:
+        explanation += f" Your related work is rated {performance}/100; guided practice can help close the remaining gap."
+    else:
+        explanation += f" Your related work is rated {performance}/100, so this step builds on that progress toward the role requirement."
+    return f"{explanation} Pair the resource with this project: {project}"
 
 
 def ai_personalize(db, user, analysis_result):
@@ -279,14 +500,11 @@ def update_progress(item_id: int, data: StatusIn, db: Session = Depends(get_db),
     item.status = data.status
     if data.status == "completed" and not was_completed:
         score = data.performance_score if data.performance_score is not None else 70
-        skill_score = db.scalar(select(UserSkill).where(UserSkill.user_id == user.id, UserSkill.skill_id == item.skill_id))
-        if skill_score:
-            growth = max(1, round(10 * score / 100))
-            skill_score.score = min(100, skill_score.score + growth)
-        else:
-            db.add(UserSkill(user_id=user.id, skill_id=item.skill_id, score=max(1, round(10 * score / 100))))
+        update_skill_score(db, user.id, item.skill_id, max(1, round(10 * score / 100)))
     db.commit()
-    result = roadmap_json(item)
+    resequence_roadmap(db, user)
+    db.refresh(item)
+    result = roadmap_json(item, db)
     result["updated_skill_score"] = db.scalar(select(UserSkill.score).where(UserSkill.user_id == user.id, UserSkill.skill_id == item.skill_id))
     return result
 
@@ -399,25 +617,42 @@ def review(evidence_id: int, data: ReviewIn, db: Session = Depends(get_db), user
     evidence = db.get(Evidence, evidence_id)
     if not evidence:
         raise HTTPException(404, "Evidence not found")
+    previous_status = evidence.status
     evidence.status, evidence.reviewer_note = data.status, data.reviewer_note
     if data.status == "approved":
         was_completed = evidence.item.status == "completed"
         evidence.item.status = "completed"
-        if not was_completed:
-            skill_score = db.scalar(select(UserSkill).where(UserSkill.user_id == evidence.user_id, UserSkill.skill_id == evidence.item.skill_id))
-            if skill_score:
-                skill_score.score = min(100, skill_score.score + 8)
-            else:
-                db.add(UserSkill(user_id=evidence.user_id, skill_id=evidence.item.skill_id, score=8))
+        if not was_completed and previous_status != "approved":
+            update_skill_score(db, evidence.user_id, evidence.item.skill_id, 8)
     elif evidence.item.status == "in_progress":
         evidence.item.status = "not_started"
     db.commit()
+    if data.status == "approved":
+        resequence_roadmap(db, evidence.user)
     return evidence_json(evidence)
 
 
 @app.get("/api/admin/roles")
 def admin_roles(db: Session = Depends(get_db), user: User = Depends(require_role("admin"))):
     return catalog(db)["roles"]
+
+
+@app.get("/api/admin/users")
+def admin_users(db: Session = Depends(get_db), user: User = Depends(require_role("admin"))):
+    users = db.scalars(select(User).order_by(User.id)).all()
+    return [{"id": item.id, "name": item.name, "email": item.email, "role": item.role} for item in users]
+
+
+@app.patch("/api/admin/users/{user_id}/role")
+def update_user_role(user_id: int, data: UserRoleIn, db: Session = Depends(get_db), user: User = Depends(require_role("admin"))):
+    if user_id == user.id:
+        raise HTTPException(403, "You cannot change your own role")
+    target = db.get(User, user_id)
+    if not target:
+        raise HTTPException(404, "User not found")
+    target.role = data.role
+    db.commit()
+    return {"id": target.id, "name": target.name, "email": target.email, "role": target.role}
 
 
 @app.post("/api/admin/roles", status_code=201)
