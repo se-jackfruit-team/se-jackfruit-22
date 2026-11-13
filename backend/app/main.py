@@ -1,7 +1,9 @@
 import os
 import json
+import asyncio
 import urllib.error
 import urllib.request
+from contextlib import asynccontextmanager
 
 import bcrypt
 from fastapi import Depends, FastAPI, HTTPException
@@ -10,14 +12,14 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
 from .auth import current_user, issue_token, require_role
-from .database import Base, SessionLocal, engine, get_db
-from .models import CareerRole, Evidence, LearningResource, RoleSkill, RoadmapItem, Skill, StudentExperience, User, UserSkill
-from .schemas import EvidenceIn, LearningResourceIn, LoginIn, ProfileIn, RegisterIn, ReviewIn, RoleIn, StatusIn, TargetIn
-from .models import CareerRole, Evidence, GitHubConnection, RoleSkill, RoadmapItem, Skill, StudentExperience, User, UserSkill
-from .schemas import EvidenceIn, LoginIn, ProfileIn, RegisterIn, ReviewIn, RoleIn, StatusIn, TargetIn, UserRoleIn
+from .database import Base, SessionLocal, engine, get_db, upgrade_schema
+from .models import CareerRole, Evidence, GitHubConnection, LearningResource, MilestoneAlert, RoleSkill, RoadmapItem, Skill, StudentExperience, User, UserSkill
+from .reminders import alert_json, create_due_alerts, create_milestone_alerts, deliver_pending_emails, list_alerts, notification_loop, utc_now, utc_iso
+from .schemas import DeadlineIn, EvidenceIn, LearningResourceIn, LoginIn, ProfileIn, RegisterIn, ReviewIn, RoleIn, StatusIn, TargetIn, UserRoleIn
 from .seed import CATALOG, seed_catalog
 
 Base.metadata.create_all(bind=engine)
+upgrade_schema()
 with SessionLocal() as startup_db:
     seed_catalog(startup_db)
     for role in ("mentor", "admin"):
@@ -28,7 +30,20 @@ with SessionLocal() as startup_db:
             startup_db.add(User(name=role.title(), email=email.lower(), role=role, password_hash=bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()))
     startup_db.commit()
 
-app = FastAPI(title="Upskill Path API", version="1.0.0")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    reminder_task = asyncio.create_task(notification_loop())
+    try:
+        yield
+    finally:
+        reminder_task.cancel()
+        try:
+            await reminder_task
+        except asyncio.CancelledError:
+            pass
+
+
+app = FastAPI(title="Upskill Path API", version="1.0.0", lifespan=lifespan)
 origins = os.getenv("CORS_ORIGINS", "http://localhost:5173").split(",")
 app.add_middleware(
     CORSMiddleware,
@@ -330,12 +345,41 @@ def roadmap_json(item: RoadmapItem, db: Session | None = None):
     certification, certification_url = certification_for(item.skill.name)
     engine = item.reason.split(":", 1)[0] if ":" in item.reason else "Adaptive recommender"
     resource = db.scalar(select(LearningResource).where(LearningResource.skill_id == item.skill_id, LearningResource.url == item.resource_url).order_by(LearningResource.id)) if db else None
-    return {"id": item.id, "skill": item.skill.name, "skill_id": item.skill_id, "title": item.title, "resource_url": item.resource_url, "resource_title": resource.title if resource else None, "resource_description": resource.description if resource else None, "resource_type": resource.resource_type if resource else None, "resource_difficulty": resource.difficulty if resource else None, "project": item.project, "reason": item.reason.split(": ", 1)[-1], "status": item.status, "order": item.order, "certification": certification, "certification_url": certification_url, "recommendation_engine": engine}
+    return {"id": item.id, "skill": item.skill.name, "skill_id": item.skill_id, "title": item.title, "resource_url": item.resource_url, "resource_title": resource.title if resource else None, "resource_description": resource.description if resource else None, "resource_type": resource.resource_type if resource else None, "resource_difficulty": resource.difficulty if resource else None, "project": item.project, "reason": item.reason.split(": ", 1)[-1], "status": item.status, "order": item.order, "due_at": utc_iso(item.due_at), "certification": certification, "certification_url": certification_url, "recommendation_engine": engine}
 
 
 @app.get("/api/roadmap")
 def get_roadmap(db: Session = Depends(get_db), user: User = Depends(require_role("student"))):
     return [roadmap_json(x, db) for x in db.scalars(select(RoadmapItem).where(RoadmapItem.user_id == user.id).order_by(RoadmapItem.order)).all()]
+
+
+@app.patch("/api/roadmap/{item_id}/deadline")
+def set_deadline(item_id: int, data: DeadlineIn, db: Session = Depends(get_db), user: User = Depends(require_role("student"))):
+    item = db.scalar(select(RoadmapItem).where(RoadmapItem.id == item_id, RoadmapItem.user_id == user.id))
+    if not item:
+        raise HTTPException(404, "Roadmap item not found")
+    item.due_at = data.due_at
+    db.commit()
+    return roadmap_json(item, db)
+
+
+@app.get("/api/alerts")
+def get_alerts(db: Session = Depends(get_db), user: User = Depends(require_role("student"))):
+    create_due_alerts(db, user.id)
+    db.commit()
+    deliver_pending_emails(db, user.id)
+    return [alert_json(alert) for alert in list_alerts(db, user.id)]
+
+
+@app.patch("/api/alerts/{alert_id}/read")
+def mark_alert_read(alert_id: int, db: Session = Depends(get_db), user: User = Depends(require_role("student"))):
+    alert = db.scalar(select(MilestoneAlert).where(MilestoneAlert.id == alert_id, MilestoneAlert.user_id == user.id))
+    if not alert:
+        raise HTTPException(404, "Alert not found")
+    if alert.read_at is None:
+        alert.read_at = utc_now()
+        db.commit()
+    return alert_json(alert)
 
 
 @app.post("/api/roadmap/generate")
@@ -501,7 +545,11 @@ def update_progress(item_id: int, data: StatusIn, db: Session = Depends(get_db),
     if data.status == "completed" and not was_completed:
         score = data.performance_score if data.performance_score is not None else 70
         update_skill_score(db, user.id, item.skill_id, max(1, round(10 * score / 100)))
+        db.flush()
+        create_milestone_alerts(db, user.id, item.role_id)
     db.commit()
+    if data.status == "completed" and not was_completed:
+        deliver_pending_emails(db, user.id)
     resequence_roadmap(db, user)
     db.refresh(item)
     result = roadmap_json(item, db)
@@ -624,11 +672,14 @@ def review(evidence_id: int, data: ReviewIn, db: Session = Depends(get_db), user
         evidence.item.status = "completed"
         if not was_completed and previous_status != "approved":
             update_skill_score(db, evidence.user_id, evidence.item.skill_id, 8)
+            db.flush()
+            create_milestone_alerts(db, evidence.user_id, evidence.item.role_id)
     elif evidence.item.status == "in_progress":
         evidence.item.status = "not_started"
     db.commit()
     if data.status == "approved":
         resequence_roadmap(db, evidence.user)
+        deliver_pending_emails(db, evidence.user_id)
     return evidence_json(evidence)
 
 
